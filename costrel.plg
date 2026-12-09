@@ -2,13 +2,13 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "costrel">
 <!ENTITY author    "heinrichchristopher">
-<!ENTITY version   "2026.12.02">
+<!ENTITY version   "2026.12.09">
 <!ENTITY launch    "Settings/Costrel">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/heinrichchristopher/costrel/main">
 <!ENTITY pluginURL "&gitURL;/costrel.plg">
 <!ENTITY pkgURL    "https://github.com/heinrichchristopher/costrel/releases/download/&version;">
 <!ENTITY pkgName   "costrel-&version;-noarch-1.txz">
-<!ENTITY pkgMD5    "00000000000000000000000000000000">
+<!ENTITY pkgMD5    "e693717af8d1ad5b693db3e7fd00c385">
 <!ENTITY plgPath   "/boot/config/plugins/&name;">
 <!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
 ]>
@@ -18,6 +18,18 @@
         support="https://github.com/heinrichchristopher/costrel/issues">
 
 <CHANGES>
+###2026.12.09
+- First release: cold backup of Unraid array shares to plain XFS disks in a USB dock, and a guided
+  restore when a data disk of an array without parity fails.
+- Plug in a cold disk: it backs up what changed for it, goes to sleep and is detached. A watcher
+  keeps track of what is pending for each disk without waking a disk.
+- Sources &amp; Assignment: each share is cut into units (folders at its split level) that live on
+  exactly one disk of its set; buffer for growth, moves, split and join, exclusions per source.
+- Restore tab: Unraid's steps, the plan per cold disk, restore with a checksum check, the list of
+  what was never backed up; a probe "what if diskN fails" at any time.
+- Verify, a brake against mass deletions, dashboard tile, notifications, reminders, History &amp; Logs.
+  German when Unraid's German language pack is active.
+
 </CHANGES>
 
 <!-- pre-install: sanity checks -->
