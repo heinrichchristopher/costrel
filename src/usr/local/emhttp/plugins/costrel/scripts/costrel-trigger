@@ -1,0 +1,38 @@
+#!/bin/bash
+# costrel-trigger - called by Costrel's udev rule (include/auto.php) when a whole disk is added.
+# udev kills slow RUN programs and gives them a minimal environment, so this only decides whether
+# the disk is an active cold disk with AUTO_RUN on, and hands "costrel-auto <id>" to "at now"
+# (detached from the udev worker); with AUTO_RUN off "costrel-auto seen <id>" (the history). The device's properties come in the environment
+# (ID_SERIAL_SHORT, ID_SERIAL, DEVNAME). Events of one disk within 10 s are merged.
+set -uo pipefail
+exec </dev/null >/dev/null 2>&1
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/auto.log"
+
+short=${ID_SERIAL_SHORT:-}; serial=${ID_SERIAL:-}
+# serials come from the device: only the characters a cold disk's serial may have (+ ':' of -N:N)
+[[ "$short" =~ ^[A-Za-z0-9._:-]{0,128}$ && "$serial" =~ ^[A-Za-z0-9._:-]{0,128}$ ]] || exit 0
+[ -n "$short$serial" ] || exit 0
+id=$($COSTREL_CLI auto-match "$short" "$serial") || exit 0
+what=""
+if [ -z "$id" ]; then id=$($COSTREL_CLI auto-match --any "$short" "$serial") || exit 0; what=" seen"; fi
+[[ "$id" =~ ^[0-9a-f]{6}$ ]] || exit 0
+
+mkdir -p "$COSTREL_VAR/auto"
+exec 5>"$COSTREL_VAR/locks/trigger"; flock -w 5 5 || exit 0
+stamp="$COSTREL_VAR/auto/$id.trigger"
+if [ -f "$stamp" ] && [ $(( $(date +%s) - $(stat -c %Y "$stamp") )) -lt 10 ]; then exit 0; fi
+touch "$stamp"
+dev=${DEVNAME:-?}
+if [ -n "$what" ]; then
+  echo "$HERE/costrel-auto seen $id" | at now >/dev/null 2>&1 || true
+elif echo "$HERE/costrel-auto $id" | at now >/dev/null 2>&1; then
+  log "trigger: cold disk [$id] plugged in ($dev) - queued"
+else
+  log "trigger: cold disk [$id] plugged in ($dev), but its run could not be queued (is atd running?)"
+fi
+exit 0

@@ -1,0 +1,5 @@
+#!/bin/bash
+# test fake: the real find; with FAKE_FIND_FAIL set it ends like a read error on a dying disk.
+/usr/bin/find "$@"; rc=$?
+[ -z "${FAKE_FIND_FAIL:-}" ] || { echo "find: '$1/x': Input/output error" >&2; exit 1; }
+exit $rc

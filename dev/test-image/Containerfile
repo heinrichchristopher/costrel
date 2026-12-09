@@ -1,0 +1,11 @@
+# Costrel test image: lint + regression suite (rootless Podman, no Unraid needed).
+# Built by dev/ct.sh; rebuilt automatically when this file changes.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      bash coreutils findutils gawk sed grep diffutils procps util-linux file gzip xz-utils \
+      php-cli jq rsync python3 shellcheck inotify-tools xfsprogs acl attr \
+      nodejs libxml2-utils ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+ENV LANG=C.UTF-8 LC_ALL=C.UTF-8
+WORKDIR /work

@@ -1,0 +1,7 @@
+Menu="Utilities"
+Type="xmenu"
+Title="Costrel"
+Icon="costrel-line.png"
+Tabs="true"
+Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'7.4.0','>=')"
+---

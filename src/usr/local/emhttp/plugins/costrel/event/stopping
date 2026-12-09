@@ -1,0 +1,6 @@
+#!/bin/bash
+# costrel - the array is about to stop: a running run, verify or restore reads /mnt/user or writes
+# to an array disk and would keep it from being unmounted; it is stopped (the next one continues)
+# and waited for, up to 60 s. emhttpd waits for this script.
+timeout 70 /usr/local/emhttp/plugins/costrel/scripts/costrel-auto array-stop >/dev/null 2>&1
+exit 0

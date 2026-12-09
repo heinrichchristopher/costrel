@@ -1,0 +1,33 @@
+Menu="Dashboard:0"
+Cond="version_compare(parse_ini_file('/etc/unraid-version')['version'],'7.4.0','>=')"
+---
+<?php
+/* Costrel dashboard tile (Unraid 7.4 tile structure, as Shive's). Everything is emitted from PHP:
+   raw HTML outside a PHP block would be mangled by the .page markdown pass. js/costrel-tile.js
+   fills it from api.php?op=status every 30 s, the bar of a running job every 3 s. */
+require_once '/usr/local/emhttp/plugins/costrel/include/gui.php';
+$crTitle = htmlspecialchars(costrel_t('Costrel cold backup'), ENT_QUOTES); $crSub = htmlspecialchars(costrel_t('Cold backup on USB disks'), ENT_QUOTES);
+$crOpen = htmlspecialchars(costrel_t('Open Costrel'), ENT_QUOTES); $crLoading = htmlspecialchars(costrel_t('loading…'), ENT_QUOTES);
+$crLogo = costrel_asset('images/costrel-line.png');
+$mytiles['costrel']['column2'] = <<<EOT
+<tbody title="{$crTitle}">
+<tr><td>
+  <span class='tile-header'>
+    <span class='tile-header-left'>
+      <img src='{$crLogo}' class='costrel-tile-logo' alt=''>
+      <div class='section'><h3 class='tile-header-main'>Costrel</h3><span>{$crSub}</span></div>
+    </span>
+    <span class='tile-header-right'>
+      <span class='tile-ctrl'><span id='costrel-tile-health'><i class='fa fa-circle-o'></i></span></span>
+      <span class='tile-header-right-controls'><a href='/Settings/Costrel' title='{$crOpen}'><i class='fa fa-cog control'></i></a></span>
+    </span>
+  </span>
+</td></tr>
+<tr><td><div id='costrel-tile-body'>{$crLoading}</div></td></tr>
+</tbody>
+EOT;
+echo "<link rel='stylesheet' href='" . costrel_asset('css/costrel-tile.css') . "'>";
+echo costrel_i18n_script();
+echo "<script src='" . costrel_asset('js/costrel.js') . "'></script>";   // Costrel.util, Costrel.prog
+echo "<script src='" . costrel_asset('js/costrel-tile.js') . "'></script>";
+?>

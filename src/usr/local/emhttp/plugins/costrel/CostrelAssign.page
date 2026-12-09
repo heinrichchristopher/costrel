@@ -1,0 +1,15 @@
+Menu="Costrel:2"
+Title="Sources & Assignment"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/costrel/include/head.php'; ?>
+<div class="costrel" id="costrel-assign">
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-sitemap"></i> <?=costrel_t('Sources and their cold disks')?></h3><a class="costrel-btn" onclick="CostrelAssign.source.add()"><i class="fa fa-plus"></i> <?=costrel_t('Add a source')?></a></div>
+    <div id="ca-note"></div>
+    <div id="ca-sources"><?=costrel_t('loading…')?></div>
+  </div>
+</div>
+<script src="<?=costrel_asset('js/costrel-assign.js')?>"></script>
+<script>$(function(){ CostrelAssign.init(); });</script>

@@ -1,0 +1,176 @@
+#!/bin/bash
+# costrel-restore - restore after a failed array disk (docs/KONZEPT.md, Restore-Assistent): the lost
+# files that lie on one cold disk go back, then they are checked by checksum. The disk is mounted
+# read-only. JSON summary on stdout, log on stderr and in /var/log/costrel/restore.log.
+#
+#   costrel-restore <disk> [--user] [--wait] [--keep]
+#       <disk>: label or id of an active cold disk; it must be attached. Each file goes back to the
+#       slot it was on (/mnt/diskN/<share>); never over a newer file, nothing is deleted.
+#       --user  through /mnt/user/<share> instead (Unraid places the files): when the new disk is
+#               smaller, or the slot left the array
+#       --wait  wait for a running run, verify or restore (one at a time) instead of exit 75
+#       --keep  leave the disk attached and spinning afterwards (by hand, tests)
+#       Run it again with the same disk to continue; one cold disk after the other.
+#   costrel-restore stop <disk>   stop it now; the next restore from that disk continues
+#   costrel-restore show          the open restore: per cold disk what is done, what differs
+#   costrel-restore mark <diskN>  restore mode for an array disk by hand: one Unraid does not
+#                                 report as failed but that lost files (xfs_repair); the plan then
+#                                 compares its inventory with /mnt/user. Ended by finish.
+#   costrel-restore finish [--force]   end the restore: report and re-acquire list to the flash,
+#                                 the new disk becomes the one the inventory knows, backup runs are
+#                                 allowed again. Refused while files are still to be restored from
+#                                 a cold disk or unchecked (--force: end it anyway).
+#
+# Only once Unraid's part is done (new disk assigned, New Config, array started, disk formatted).
+# Exit 0 ok / stopped / nothing on this disk / finished, 1 error or refused, 3 files differ or could
+# not be read, not enough space, no restore open, or not finished; 75 another run, verify or restore.
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+# shellcheck source=lib/attach.sh
+source "$HERE/lib/attach.sh"
+# shellcheck source=lib/run.sh
+source "$HERE/lib/run.sh"
+# shellcheck source=lib/restore.sh
+source "$HERE/lib/restore.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/restore.log"
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_WHAT=restore
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_FAILED="not restored"
+
+
+# the restore check; not ready: why (log), exit 3 when nothing is open
+ready_or_exit() {
+  local chk
+  chk=$($COSTREL_CLI restore-check) && return 0
+  log "restore: $(jq -r .why <<<"$chk")"
+  exit 3
+}
+
+finish() {
+  local force=() res rc acc=() arch
+  [ "${1:-}" = --force ] && force=(--force)
+  cd_lock 0
+  ready_or_exit
+  plan_lock || die "restore: the plan lock could not be taken"   # restore-close reads this plan
+  COSTREL_PLAN_HELD=1 "$HERE/costrel-plan" >/dev/null || die "restore: no restore plan"
+  res=$($COSTREL_CLI restore-close "${force[@]}"); rc=$?
+  plan_unlock
+  if [ $rc = 3 ]; then
+    jq -r '.refused[] | "restore: not finished: \(.)"' <<<"$res" | while IFS= read -r l; do log "$l"; done
+    log "restore: costrel-restore finish --force ends it anyway"
+    # the Restore tab shows why (the finish runs in the background there)
+    jq -c '{reason: (.refused | join("; "))}' <<<"$res" | $COSTREL_CLI history-add finish - refused >/dev/null 2>&1 || log "restore: the history could not be written"
+    exit 3
+  fi
+  [ $rc = 0 ] || die "restore: could not finish"
+  jq -r '.open[] | "restore: finished anyway: \(.)"' <<<"$res" | while IFS= read -r l; do log "$l"; done
+  jq -r '.retired[] | "restore: \(.) left the array: retired"' <<<"$res" | while IFS= read -r l; do log "$l"; done
+  mapfile -t acc < <(jq -r '.accept[] | "--accept=" + .' <<<"$res")
+  if ! "$HERE/costrel-inventory" --wait --all "${acc[@]}"; then
+    log "restore: the inventory could not take the new disk (see above); run costrel-restore finish again"
+    exit 1
+  fi
+  $COSTREL_CLI restore-clear || log "restore: its state could not be removed"
+  # the copies of the inventory skipped the new disk while the restore was open
+  "$HERE/costrel-share" >/dev/null 2>&1; $COSTREL_CLI inventory-copies >/dev/null || log "restore: inventory copies on the array disks incomplete"
+  arch=$(jq -r .archive <<<"$res")
+  reacq=$(jq -r 'if .reacquire == "" then "nothing to re-acquire" else "re-acquire list \(.reacquire) (\(.never_backed_up) never backed up, \(.not_restored) not restored)" end' <<<"$res")
+  if $COSTREL_CLI array-check >/dev/null; then
+    log "restore: finished - report $arch, $reacq; backup runs are allowed again"
+    cd_notify normal "Costrel: restore finished" "$reacq<br>backup runs are allowed again"
+  else
+    log "restore: finished, but the array check still fails: $($COSTREL_CLI array-check | jq -r .stage)"
+  fi
+  jq -c '{never_backed_up, not_restored}' <<<"$res" | $COSTREL_CLI history-add finish - finished >/dev/null 2>&1 || log "restore: the history could not be written"
+  jq -c '{status: "finished", archive, reacquire, never_backed_up, not_restored, accept, retired, open}' <<<"$res"
+  exit 0
+}
+
+mark() {
+  local slot="$1" err
+  cd_lock 0
+  if ! err=$($COSTREL_CLI restore-mark "$slot" 2>&1 >/dev/null); then die "restore: $err"; fi
+  log "restore: $slot is in restore mode, by hand: backup runs pause until costrel-restore finish"
+  jq -nc --arg s "$slot" '{status: "marked", slot: $s}'
+  exit 0
+}
+
+case "${1:-}" in
+  stop) cd_stop "${2:-}"; exit 0 ;;
+  show) $COSTREL_CLI restore-show; exit $? ;;
+  finish) finish "${2:-}" ;;
+  mark) mark "${2:-}" ;;
+  ''|-*) sed -n '2,26p' "$0"; exit 1 ;;
+esac
+
+REF="$1"; shift
+WAIT=0; KEEP=0; USEROPT=()
+while [ $# -gt 0 ]; do case "$1" in
+  --wait) WAIT=1 ;; --keep) KEEP=1 ;; --user) USEROPT=(--user) ;;
+  *) die "restore: unknown option $1" ;; esac; shift; done
+
+cd_lookup "$REF"
+cd_lock "$WAIT"
+ready_or_exit
+plan_lock || cd_refuse "the plan lock could not be taken"   # restore_prepare reads this plan
+COSTREL_PLAN_HELD=1 "$HERE/costrel-plan" >/dev/null || cd_refuse "no restore plan"
+cd_find
+
+# what to do: decided before the disk is mounted
+restore_prepare "$ID" "$CD_MOUNT_BASE/$LABEL" "${USEROPT[@]}"; rc=$?
+plan_unlock
+case $rc in
+  0) ;;
+  2) log "restore: nothing to restore from $LABEL"
+     others=$(jq -r --arg d "$ID" '[.plan.cold[]? | select(.disk != $d and .files > 0) | "\(.label) (\(if .files == 1 then "1 file" else "\(.files) files" end))"] | join(", ")' <<<"$($COSTREL_CLI restore-show)")
+     [ -z "$others" ] || log "restore: still to restore from $others"
+     [ $KEEP = 1 ] || cd_detach
+     if [ -n "$others" ]; then cd_notify normal "Costrel: nothing to restore from $LABEL" "still to restore from $others<br>it can be removed"
+     else cd_notify normal "Costrel: nothing to restore from $LABEL" "it can be removed"; fi
+     cd_history nothing
+     jq -c '{disk, label, status: "nothing"}' <<<"$RESTORE_PREP"
+     exit 0 ;;
+  3) why=$(jq -r --arg l "$LABEL" '[(.refused.gone[] | if .slot == "" then "files that came after the last inventory (\(.files)) have no known disk to go back to (several disks failed) - costrel-restore \($l) --user"
+                                                      else "files of \(.slot) (\(.files)) have no disk to go back to - costrel-restore \($l) --user" end),
+                                    (.refused.space[] | (.avail / 1e9 * 100 | floor / 100) as $a | (.need / 1e9 * 100 | ceil / 100) as $n
+                                       | if .target == "user" then "/mnt/user has \($a) GB free, the files need \($n) GB"
+                                         else "\(.target) has \($a) GB free, the files need \($n) GB - costrel-restore \($l) --user writes them through /mnt/user" end)] | join("; ")' <<<"$RESTORE_PREP")
+     log "restore: $LABEL $CD_FAILED: $why"
+     cd_history refused "$(jq -nc --arg r "$why" '{reason: $r}')"
+     cd_notify alert "Costrel: $LABEL $CD_FAILED" "$why"
+     printf '%s\n' "$RESTORE_PREP"
+     exit 3 ;;
+  *) cd_refuse "no restore list for this disk" ;;
+esac
+log "restore: $(jq -r '"\(.label): \(.files) files (\(.bytes / 1e9 * 100 | round / 100) GB) in \(.copy) units" + (if .check > 0 then ", \(.check) units to check from before" else "" end) + (if .user then ", through /mnt/user" else "" end)' <<<"$RESTORE_PREP")"
+jq -r '.unsafe[] | "restore: unit name cannot be a path, not restored: \(.)"' <<<"$RESTORE_PREP" | while IFS= read -r l; do log "$l"; done
+
+cd_mount ro
+run_disk_present() { cd_present; }
+cd_active
+
+trap 'RUN_STOP=1; run_reap' TERM INT
+log "restore: $LABEL [$ID] on /dev/$DEVNAME mounted read-only at $MNT"
+T0=$(date +%s)
+restore_disk "$ID" "$MNT"; rc=$?
+[ $rc = 0 ] || RESTORE_STATUS=error
+trap - TERM INT
+
+cd_unmount || RESTORE_STATUS=error
+# shellcheck disable=SC2034  # read by cd_job_note in lib/attach.sh
+MIN=$(cd_duration "$T0")
+# the plan in RAM as it is now (costrel-restore show; the next disk)
+"$HERE/costrel-plan" >/dev/null 2>&1 || log "restore: the plan could not be renewed"
+case "$RESTORE_STATUS" in
+  ok|partial|stopped|differs) [ $KEEP = 1 ] || cd_detach ;;     # read-only: nothing to keep it for
+esac
+[ -n "$RESTORE_SUMMARY" ] || RESTORE_SUMMARY=$(jq -nc --arg s "${RESTORE_STATUS:-error}" --arg d "$ID" --arg l "$LABEL" '{disk:$d, label:$l, status:$s}')
+cd_job_note "$RESTORE_SUMMARY" "${RESTORE_STATUS:-error}"
+cd_history_end "${RESTORE_STATUS:-error}" "$RESTORE_SUMMARY" "$T0"
+jq -c --arg s "${RESTORE_STATUS:-error}" '.status = $s' <<<"$RESTORE_SUMMARY"
+case "$RESTORE_STATUS" in ok|stopped) exit 0 ;; partial|differs) exit 3 ;; *) exit 1 ;; esac

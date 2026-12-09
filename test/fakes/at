@@ -1,0 +1,5 @@
+#!/bin/bash
+# test fake for at: "at now" records the job (stdin) in $FAKE_AT_LOG; FAKE_AT_OFF=1: atd is down.
+[ -z "${FAKE_AT_OFF:-}" ] || { echo "Can't open /var/run/atd.pid" >&2; exit 1; }
+[ "${1:-}" = now ] || exit 1
+cat >> "${FAKE_AT_LOG:-/tmp/at.log}"

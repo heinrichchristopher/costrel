@@ -1,0 +1,162 @@
+#!/bin/bash
+# costrel-watch - the watcher (docs/KONZEPT.md, Überwachung): inotify on /mnt/user/<share> of every
+# source (costrel-inotify: like inotifywait -m -r, but it reports a full event queue); the journal (include/journal.php) records what comes, changes, moves or goes, so
+# Costrel knows what is pending per cold disk and what came after the last inventory. Nothing is
+# read from a disk for it. Log: /var/log/costrel/watch.log.
+#
+#   costrel-watch start [--now]   start it. Without --now only when every array disk with source
+#                                 files is spinning: setting the watches reads every folder, and with
+#                                 a cold cache that wakes the disks (ANNAHMEN, A10). Array start:
+#                                 --now (the disks run anyway); after a crash or an update: without.
+#   costrel-watch start --cron    like start without --now; a reason for not starting is logged
+#                                 once, not every 15 minutes (costrel-auto cron)
+#   costrel-watch update          after a plugin install: a running watcher whose code changed is
+#                                 stopped and started again without --now (KONZEPT: a new watcher
+#                                 waits until every disk spins; until then the journal is
+#                                 incomplete); unchanged code keeps running; none runs: start
+#   costrel-watch restart         the sources changed (Assignment tab): a running watcher is
+#                                 stopped and started again without --now, on the new set of shares
+#   costrel-watch stop            stop it; the journal goes to the flash
+#   costrel-watch status          JSON: running, complete since, pending per cold disk
+#
+# Exit 0 started / already running / stopped / status, 1 error, 3 not started now (array stopped,
+# no sources, disks asleep: the reason is logged).
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+costrel_dirs
+W="$COSTREL_VAR/watch"
+mkdir -p "$W"
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/watch.log"
+
+# the pid in a file, if that process is still the one meant
+alive() {   # <pid file> <word in its command line>
+  local pid
+  pid=$(cat "$1" 2>/dev/null) || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
+  tr '\0' ' ' 2>/dev/null < "/proc/$pid/cmdline" | grep -F -- "$2" >/dev/null || return 1
+  echo "$pid"
+}
+
+# the code the watcher runs: its scripts and the PHP of the reader
+code_hash() { cat "$HERE/costrel-watch" "$HERE/costrel-inotify" "$HERE/lib/common.sh" "$HERE"/../include/*.php 2>/dev/null | sha256sum | cut -c1-64; }
+
+daemon() {   # <root>... : runs in its own session (setsid)
+  local rc ipid
+  # never keep a folder under /mnt/user busy: Unraid could not unmount it when the array stops
+  cd / || exit 1
+  echo $$ > "$W/daemon.pid"
+  code_hash > "$W/code.sha"
+  rm -f "$W/fifo" "$W/inotify.err"
+  mkfifo -m 0600 "$W/fifo" || { log "watch: no fifo"; exit 1; }
+  # NUL-separated records: events, cookie (pairs MOVED_FROM/MOVED_TO), path; names may hold anything
+  "$HERE/costrel-inotify" "$@" > "$W/fifo" 2> "$W/inotify.err" &
+  echo $! > "$W/inotify.pid"
+  $COSTREL_CLI watch-journal "$W/inotify.err" < "$W/fifo"
+  rc=$?
+  if ipid=$(alive "$W/inotify.pid" costrel-inotify); then kill -TERM "$ipid" 2>/dev/null; fi
+  rm -f "$W/fifo" "$W/inotify.pid" "$W/daemon.pid" "$W/code.sha"
+  exit $rc
+}
+
+stop() {
+  local pid ipid i
+  if ! pid=$(alive "$W/daemon.pid" costrel-watch); then
+    echo '{"status":"not running"}'; return 0
+  fi
+  # costrel-inotify ends -> the reader sees the end of its input, writes the journal and ends
+  if ipid=$(alive "$W/inotify.pid" costrel-inotify); then kill -TERM "$ipid" 2>/dev/null; fi
+  for ((i = 0; i < 300; i++)); do
+    alive "$W/daemon.pid" costrel-watch >/dev/null || break
+    sleep 0.1
+  done
+  if alive "$W/daemon.pid" costrel-watch >/dev/null; then
+    log "watch: the reader did not end, stopped by force (the journal on the flash may be up to an hour old)"
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    rm -f "$W/daemon.pid" "$W/inotify.pid" "$W/fifo"
+  fi
+  log "watch: stopped"
+  echo '{"status":"stopped"}'
+}
+
+# the started time the reader wrote into the journal in RAM (0 = not yet)
+# (no journal yet: jq gets no input and prints nothing, so the default is set here)
+started() {
+  local t
+  t=$(sed -n '2s/^#meta //p' "$W/journal.tsv" 2>/dev/null | jq -r '.started // 0' 2>/dev/null)
+  [[ "$t" =~ ^[0-9]+$ ]] && echo "$t" || echo 0
+}
+
+start() {
+  local now=() chk roots=() need cur i rc t0 why cron=0
+  case "${1:-}" in --now) now=(--now) ;; --cron) cron=1 ;; esac
+  exec 9>"$COSTREL_VAR/locks/watch"
+  flock -n 9 || { log "watch: another start or stop is running"; exit 75; }
+  if alive "$W/daemon.pid" costrel-watch >/dev/null; then
+    $COSTREL_CLI watch-status; return 0
+  fi
+  chk=$($COSTREL_CLI watch-check "${now[@]}"); rc=$?
+  if [ $rc = 3 ]; then
+    why=$(jq -r .why <<<"$chk")
+    # from cron: the same reason only once
+    if [ $cron = 0 ] || [ "$(cat "$W/not-started" 2>/dev/null)" != "$why" ]; then log "watch: not started: $why"; fi
+    printf '%s' "$why" > "$W/not-started"
+    exit 3
+  fi
+  [ $rc = 0 ] || die "watch: check failed"
+  rm -f "$W/not-started"
+  mapfile -t roots < <(jq -r '.roots[]' <<<"$chk")
+  # one watch per folder: the limit must hold every folder of the sources (and new ones)
+  need=$(jq -r '.watches * 2 + 8192' <<<"$chk")
+  cur=$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null || echo 0)
+  if [ "$cur" -lt "$need" ]; then
+    if echo "$need" > /proc/sys/fs/inotify/max_user_watches 2>/dev/null; then log "watch: inotify watch limit raised from $cur to $need"
+    else log "watch: the inotify watch limit ($cur) could not be raised to $need"; fi
+  fi
+  log "watch: starting on ${roots[*]}"
+  t0=$(date +%s)
+  # without the lock (fd 9): the daemon outlives this start
+  setsid bash "$0" _daemon "${roots[@]}" < /dev/null >> "$LOG_FILE" 2>&1 9>&- &
+  # until the watches are set (with a cold cache about a minute for 2300 folders)
+  for ((i = 0; i < 3000; i++)); do
+    sleep 0.2
+    [ "$(started)" -ge "$t0" ] && break
+    if [ $i -gt 10 ] && ! alive "$W/daemon.pid" costrel-watch >/dev/null; then
+      log "watch: it ended at once - see $LOG_FILE"; exit 1
+    fi
+  done
+  [ "$(started)" -ge "$t0" ] || log "watch: the watches are still being set - see $LOG_FILE"
+  $COSTREL_CLI watch-status
+}
+
+update() {
+  local pid
+  if pid=$(alive "$W/daemon.pid" costrel-watch) && [ -n "$pid" ]; then
+    if [ "$(cat "$W/code.sha" 2>/dev/null)" = "$(code_hash)" ]; then
+      log "watch: its code is unchanged - it keeps running"; $COSTREL_CLI watch-status; return 0
+    fi
+    log "watch: its code changed - restarting it"
+    ( exec 9>"$COSTREL_VAR/locks/watch"; flock -w 10 9; stop >/dev/null )
+  fi
+  start
+}
+
+restart() {
+  if alive "$W/daemon.pid" costrel-watch >/dev/null; then
+    log "watch: the sources changed - restarting it"
+    ( exec 9>"$COSTREL_VAR/locks/watch"; flock -w 10 9; stop >/dev/null )
+  fi
+  start
+}
+
+case "${1:-}" in
+  _daemon) shift; daemon "$@" ;;
+  start) start "${2:-}" ;;
+  update) update ;;
+  restart) restart ;;
+  stop) exec 9>"$COSTREL_VAR/locks/watch"; flock -w 10 9 || log "watch: a start is still running, stopping anyway"; stop ;;
+  status) $COSTREL_CLI watch-status ;;
+  *) sed -n '2,23p' "$0"; exit 1 ;;
+esac

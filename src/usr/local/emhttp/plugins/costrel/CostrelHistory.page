@@ -1,0 +1,28 @@
+Menu="Costrel:4"
+Title="History & Logs"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/costrel/include/head.php'; ?>
+<div class="costrel" id="costrel-history">
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-history"></i> <?=costrel_t('Cold disks')?></h3><a class="costrel-ico" title="<?=htmlspecialchars(costrel_t('Refresh'), ENT_QUOTES)?>" onclick="CostrelHistory.refresh()"><i class="fa fa-refresh"></i></a></div>
+    <div id="ch-disks" class="costrel-tiles wide"><?=costrel_t('loading…')?></div>
+  </div>
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-list"></i> <?=costrel_t('What happened')?></h3></div>
+    <div class="costrel-toolbar"><select id="ch-disk"></select> <span class="costrel-hint" id="ch-count"></span></div>
+    <div id="ch-events"></div>
+  </div>
+  <div class="costrel-section">
+    <div class="costrel-toolbar">
+      <span class="costrel-form-l"><i class="fa fa-file-text-o"></i> <?=costrel_t('Log file')?></span>
+      <select id="ch-log" style="min-width:20rem"></select>
+      <a class="costrel-btn" onclick="CostrelHistory.log()"><i class="fa fa-eye"></i> <?=costrel_t('View')?></a>
+      <span class="costrel-hint" id="ch-log-note"></span>
+    </div>
+    <pre id="ch-log-content" class="costrel-log" style="display:none"></pre>
+  </div>
+</div>
+<script src="<?=costrel_asset('js/costrel-history.js')?>"></script>
+<script>$(function(){ CostrelHistory.init(); });</script>

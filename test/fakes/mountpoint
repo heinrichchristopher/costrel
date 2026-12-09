@@ -1,0 +1,5 @@
+#!/bin/bash
+# test fake: the container has no mounts for /mnt/diskN; FAKE_UNMOUNTED lists those that are not.
+d="${*: -1}"
+case " ${FAKE_UNMOUNTED:-} " in *" $d "*) exit 1 ;; esac
+[ -d "$d" ]

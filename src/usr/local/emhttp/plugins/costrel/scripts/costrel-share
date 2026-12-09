@@ -1,0 +1,69 @@
+#!/bin/bash
+# costrel-share - sets up Costrel's own share (inventory copies on every array disk) through
+# emhttpd, like the WebUI's "Add Share": array disks only, SMB and NFS off. Does nothing when it
+# exists and is not exported. Exit 0 ok, 1 failed, 3 array not started.
+#
+#   costrel-share --remove   the last source is gone: the inventory copies leave the array disks,
+#                            then the share goes, like the WebUI's "Delete": emhttpd deletes only a
+#                            share that is empty and still has a folder ("does not exist" without
+#                            one), then removes its folders on every disk and its settings. Without
+#                            any folder only the settings file is left: it is removed like emhttpd
+#                            would. Files Costrel did not put there stay, and with them the share.
+#                            The inventory on the flash stays.
+set -uo pipefail
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+costrel_dirs
+
+if [ "${1:-}" = --remove ]; then
+  exec 9>"$COSTREL_VAR/locks/inventory"; flock 9   # no inventory puts its copies there meanwhile
+  srcs=$($COSTREL_CLI source-shares) || die "share: the sources could not be read"
+  [ -z "$srcs" ] || { log "share: there is a source again, the share costrel stays"; exit 0; }
+  [ "$($COSTREL_CLI array-state | jq -r .md_state)" = STARTED ] || { log "share: the array is not started, the share costrel stays"; exit 3; }
+  dirs=$($COSTREL_CLI share-dirs) || die "share: the array disks could not be read"
+  [ -n "$dirs" ] || [ "$($COSTREL_CLI share-status)" != missing ] || exit 0
+  left=()
+  while IFS=$'\t' read -r slot dir; do
+    [ -n "$slot" ] || continue
+    mountpoint -q "$(dirname "$dir")" || { log "share: $slot is not mounted"; left+=("$slot"); continue; }
+    rm -rf -- "$dir/inventory" || log "share: the inventory copies on $slot could not be removed"
+    [ -z "$(ls -A -- "$dir")" ] || left+=("$slot")   # the empty folder stays for emhttpd's Delete
+  done <<<"$dirs"
+  if [ ${#left[@]} -gt 0 ]; then
+    log "share: costrel holds other files on $(IFS=,; echo "${left[*]}"): it stays (the inventory copies are gone)"
+    exit 1
+  fi
+  if [ -z "$dirs" ]; then
+    $COSTREL_CLI share-forget || die "share: the settings of the share costrel could not be removed"
+  elif [ "$($COSTREL_CLI share-status)" != missing ]; then
+    command -v emcmd >/dev/null || die "share: emcmd not found"
+    emcmd "cmdEditShare=Delete&shareName=costrel&shareNameOrig=costrel&confirmDelete=on" || die "share: Delete failed"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$($COSTREL_CLI share-status)" = missing ] && break; sleep 1; done
+    [ "$($COSTREL_CLI share-status)" = missing ] || die "share: the share costrel is still there"
+  else
+    while IFS=$'\t' read -r _ d; do rmdir -- "$d" 2>/dev/null; done <<<"$dirs"   # folders without settings
+  fi
+  log "share: costrel removed (the last source is gone)"
+  exit 0
+fi
+
+st=$($COSTREL_CLI share-status)
+[ "$st" = ok ] && exit 0
+[ "$($COSTREL_CLI array-state | jq -r .md_state)" = STARTED ] || { log "share: the array is not started"; exit 3; }
+command -v emcmd >/dev/null || die "share: emcmd not found"
+# form values are URL-encoded; emcmd adds the CSRF token
+if [ "$st" = missing ]; then
+  log "share: creating the share costrel"
+  emcmd "cmdEditShare=Add%20Share&shareName=costrel&shareNameOrig=&shareComment=Costrel%20inventory%20copies&shareAllocator=highwater&shareSplitLevel=&shareFloor=0&shareInclude=&shareExclude=&shareUseCache=no&shareCachePool=&shareCOW=auto&shareExport=-&shareExportNFS=-" \
+    || die "share: Add Share failed"
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ "$($COSTREL_CLI share-status)" != missing ] && break; sleep 1; done
+if [ "$($COSTREL_CLI share-status)" = exported ]; then
+  log "share: turning SMB and NFS export off"
+  emcmd "changeShareSecurity=Apply&shareName=costrel&shareExport=-&shareSecurity=public&shareCaseSensitive=auto&shareVolsizelimit=" || die "share: SMB setting failed"
+  emcmd "changeShareSecurityNFS=Apply&shareName=costrel&shareExportNFS=-&shareSecurityNFS=public" || die "share: NFS setting failed"
+  sleep 1
+fi
+st=$($COSTREL_CLI share-status)
+[ "$st" = ok ] || die "share: the share costrel is $st"
+log "share: costrel is set up"

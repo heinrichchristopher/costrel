@@ -1,0 +1,155 @@
+#!/usr/bin/perl
+# costrel-inotify - the event source of costrel-watch: inotify on the given folders and every folder
+# below them (like inotifywait -m -r), written to stdout as NUL-terminated records of three fields:
+# events (inotifywait's names, comma-separated), cookie (decimal; pairs MOVED_FROM and MOVED_TO,
+# 0 = none), path. Unlike inotifywait it reports a full kernel queue: inotifywait prints only the
+# events of its mask and IN_Q_OVERFLOW is never in it, so lost events went unnoticed (VM, 02.12.2026).
+#
+#   costrel-inotify <folder>...
+#
+# stderr: "Watches established." once every folder is watched (costrel_watch_reader waits for it),
+# and errors. Ends with 0 when no watch is left (the folders were unmounted: array stop), 1 on an
+# error (the watch limit: fs.inotify.max_user_watches). x86_64 only (Unraid), plain Perl: the
+# syscalls by number, no modules beyond the core.
+use strict;
+use warnings;
+use POSIX ();
+use Errno qw(ENOENT ENOTDIR EACCES ENOSPC EINTR EAGAIN);
+
+die "costrel-inotify: x86_64 only\n" unless (POSIX::uname())[4] eq 'x86_64';
+die "usage: costrel-inotify <folder>...\n" unless @ARGV;
+my ($SYS_INIT1, $SYS_ADD, $SYS_RM) = (294, 254, 255);
+my %BIT = (ACCESS => 0x1, MODIFY => 0x2, ATTRIB => 0x4, CLOSE_WRITE => 0x8, CLOSE_NOWRITE => 0x10, OPEN => 0x20,
+           MOVED_FROM => 0x40, MOVED_TO => 0x80, CREATE => 0x100, DELETE => 0x200, DELETE_SELF => 0x400,
+           MOVE_SELF => 0x800, UNMOUNT => 0x2000, Q_OVERFLOW => 0x4000, IGNORED => 0x8000, ISDIR => 0x40000000);
+my @ORDER = qw(ACCESS MODIFY ATTRIB CLOSE_WRITE CLOSE_NOWRITE OPEN MOVED_FROM MOVED_TO CREATE DELETE DELETE_SELF MOVE_SELF UNMOUNT);
+my $ONLYDIR = 0x1000000; my $DONT_FOLLOW = 0x2000000; my $EXCL_UNLINK = 0x4000000; my $CLOEXEC = 0x80000;
+my $MASK = $BIT{CLOSE_WRITE} | $BIT{CREATE} | $BIT{DELETE} | $BIT{MOVED_FROM} | $BIT{MOVED_TO} | $ONLYDIR | $DONT_FOLLOW | $EXCL_UNLINK;
+
+my $fd = syscall($SYS_INIT1, $CLOEXEC);
+die "costrel-inotify: inotify_init1: $!\n" if $fd < 0;
+open(my $in, '<&=', $fd) or die "costrel-inotify: fd $fd: $!\n";
+binmode $in; binmode STDOUT;
+
+my %path;   # watch descriptor => folder
+my %wd;     # folder => watch descriptor
+my %from;   # cookie => folder that was moved away (MOVED_FROM, its MOVED_TO not seen yet)
+my $out = '';
+
+sub watch_one {
+  my ($dir) = @_;
+  my $p = "$dir";    # a string: syscall passes it as a pointer
+  my $w = syscall($SYS_ADD, $fd, $p, $MASK);
+  if ($w < 0) {
+    return 0 if $! == ENOENT || $! == ENOTDIR || $! == EACCES;    # gone meanwhile, or not a folder
+    print STDERR "Failed to watch $dir; upper limit on inotify watches reached!\n" if $! == ENOSPC;
+    print STDERR "Failed to watch $dir: $!\n" if $! != ENOSPC;
+    exit 1;
+  }
+  delete $wd{$path{$w}} if defined $path{$w} && $path{$w} ne $dir;
+  $path{$w} = $dir; $wd{$dir} = $w;
+  return 1;
+}
+
+# the folder first, then what is in it: a subfolder made meanwhile shows as CREATE in the parent
+sub watch_tree {
+  my @todo = @_;
+  while (@todo) {
+    my $d = pop @todo;
+    my @st = lstat $d;
+    next unless @st && -d _;
+    watch_one($d) or next;
+    opendir(my $dh, $d) or next;
+    while (defined(my $e = readdir $dh)) {
+      next if $e eq '.' || $e eq '..';
+      my $c = "$d/$e";
+      my @s = lstat $c;
+      push @todo, $c if @s && -d _;
+    }
+    closedir $dh;
+  }
+}
+
+sub below { my ($p, $top) = @_; return $p eq $top || index($p, "$top/") == 0; }
+
+# a folder renamed inside the watched ones: its watches stay, their paths change
+sub rename_tree {
+  my ($old, $new) = @_;
+  for my $p (grep { below($_, $old) } keys %wd) {
+    my $w = delete $wd{$p};
+    my $q = $new . substr($p, length $old);
+    $path{$w} = $q; $wd{$q} = $w;
+  }
+}
+
+# a folder moved out of the watched ones: its watches go (they would report under the old path)
+sub unwatch_tree {
+  my ($old) = @_;
+  for my $p (grep { below($_, $old) } keys %wd) {
+    my $w = delete $wd{$p};
+    delete $path{$w};
+    syscall($SYS_RM, $fd, $w);
+  }
+}
+sub moved_out { my ($keep) = @_; for my $c (keys %from) { next if defined $keep && $c == $keep; unwatch_tree(delete $from{$c}); } }
+
+sub emit { $out .= "$_[0]\0$_[1]\0$_[2]\0"; }
+sub flush_out {
+  while (length $out) {
+    my $n = syswrite(STDOUT, $out);
+    if (!defined $n) { next if $! == EINTR || $! == EAGAIN; exit 1; }
+    substr($out, 0, $n, '');
+  }
+}
+
+sub handle {
+  my ($w, $mask, $cookie, $name) = @_;
+  if ($mask & $BIT{Q_OVERFLOW}) { emit('Q_OVERFLOW', 0, ''); return; }
+  if ($mask & $BIT{IGNORED}) {
+    my $d = delete $path{$w};
+    delete $wd{$d} if defined $d && ($wd{$d} // -1) == $w;
+    return;
+  }
+  my $dir = $path{$w};
+  return unless defined $dir;
+  my $full = $name eq '' ? $dir : "$dir/$name";
+  my $isdir = $mask & $BIT{ISDIR};
+  my $pair = ($mask & $BIT{MOVED_TO}) && exists $from{$cookie};
+  moved_out($pair ? $cookie : undef) if %from;
+  if ($isdir && ($mask & $BIT{MOVED_FROM})) { $from{$cookie} = $full; }
+  elsif ($isdir && ($mask & $BIT{MOVED_TO})) {
+    if ($pair) { rename_tree(delete $from{$cookie}, $full); } else { watch_tree($full); }
+  }
+  elsif ($isdir && ($mask & $BIT{CREATE})) { watch_tree($full); }
+  my @n = grep { $mask & $BIT{$_} } @ORDER;
+  push @n, 'CLOSE' if $mask & ($BIT{CLOSE_WRITE} | $BIT{CLOSE_NOWRITE});
+  push @n, 'ISDIR' if $isdir;
+  emit(join(',', @n), $cookie, $full);
+}
+
+for my $r (@ARGV) { die "costrel-inotify: $r is not a folder\n" unless -d $r; }
+watch_tree($_) for @ARGV;
+print STDERR "Watches established.\n";
+
+my $buf;
+while (1) {
+  my $rin = ''; vec($rin, $fd, 1) = 1;
+  my $n = select(my $rout = $rin, undef, undef, %from ? 0.5 : undef);
+  if ($n < 0) { next if $! == EINTR; die "costrel-inotify: select: $!\n"; }
+  if ($n == 0) { moved_out(undef); next; }      # no MOVED_TO came: moved out
+  my $got = sysread($in, $buf, 1 << 20);
+  if (!defined $got) { next if $! == EINTR || $! == EAGAIN; die "costrel-inotify: read: $!\n"; }
+  last if $got == 0;
+  my $off = 0;
+  while ($off + 16 <= length $buf) {
+    my ($w, $mask, $cookie, $len) = unpack('l L L L', substr($buf, $off, 16));
+    my $name = substr($buf, $off + 16, $len);
+    $name =~ s/\0+\z//;
+    $off += 16 + $len;
+    handle($w, $mask, $cookie, $name);
+  }
+  flush_out();
+  last unless %path;                             # every watch is gone: unmounted
+}
+flush_out();
+exit 0;

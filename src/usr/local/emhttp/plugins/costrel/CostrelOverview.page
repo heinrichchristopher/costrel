@@ -1,0 +1,19 @@
+Menu="Costrel:1"
+Title="Overview"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/costrel/include/head.php'; ?>
+<div class="costrel" id="costrel-overview">
+  <div id="cr-bar" class="costrel-statusbar"><?=costrel_t('loading…')?></div>
+  <div id="cr-start"></div>
+  <div id="cr-attn"></div>
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-hdd-o"></i> <?=costrel_t('Cold disks')?></h3><a class="costrel-btn" onclick="CostrelOverview.setup.open()"><i class="fa fa-plus"></i> <?=costrel_t('Set up a disk')?></a></div>
+    <div id="cr-setup" class="costrel-panel" style="display:none"></div>
+    <div id="cr-disks"></div>
+  </div>
+  <div id="cr-missing"></div>
+</div>
+<script src="<?=costrel_asset('js/costrel-overview.js')?>"></script>
+<script>$(function(){ CostrelOverview.init(); });</script>

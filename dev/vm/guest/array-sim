@@ -1,0 +1,367 @@
+#!/bin/bash
+# array-sim - started Unraid array for the unlicensed test VM (runs INSIDE the VM).
+#
+# Unraid refuses a licence for QEMU's USB stick, and emhttpd starts the array only with one.
+# This script does the array part itself:
+#   - array: Unraid's own md driver (md_unraid, GPL, source in /usr/src/linux-*-Unraid), driven
+#     through /proc/mdcmd exactly as emhttpd does it ("import slot dev offset size erased id",
+#     "start STATE", "stop"). Disk states, superblock, missing/wrong/new disks, NEW_ARRAY,
+#     ERROR:TOO_MANY_MISSING_DISKS and /dev/mdNp1 are therefore real. Own superblock file
+#     (/boot/config/stave-dev/super.dat), Unraid's /boot/config/super.dat is not touched.
+#   - pools: LUKS + ZFS (minikeg) and XFS (cache), mounted at /mnt/<pool>
+#   - user shares: /mnt/user (disks + pools), /mnt/user0 (disks) as a FUSE union with mergerfs,
+#     policy epmfs. emhttpd and shfs are proprietary and licence-bound - not used.
+#   - /var/local/emhttp/var.ini, disks.ini, shares.ini: written like emhttpd does (md values
+#     straight from /proc/mdstat); emhttpd is stopped meanwhile, "stop" starts it again.
+#   - emhttp events (starting, array_started, disks_mounted, svcs_restarted, started / stopping …)
+#
+#   array-sim format             partition + format blank configured disks (once); while started:
+#                                format unmountable array disks (like the "Format" button)
+#   array-sim start [STATE]      start; STOPPED and NEW_ARRAY start by themselves, any other md
+#                                state (e.g. DISABLE_DISK) only when named, ERROR:* never
+#   array-sim stop | status
+#   array-sim assign N SERIAL|none   slot assignment (like the dropdown on Main), array stopped
+#   array-sim newconfig          Tools → New Config (keeps the assignments), array stopped
+#   array-sim errors N read|write    md simulates read/write errors on disk N
+#   array-sim spin N up|down     spin state of disk N in disks.ini (+ hdparm -y on down)
+#
+# Configuration: /boot/config/stave-dev/array-sim.cfg (written by dev/vm/vm.sh)
+#   SLOTS="disk1=STAVEDISK1 ..."  POOLS="minikeg=STAVEPOOL1:luks:zfs cache=STAVECACHE1:xfs"
+#   LUKS_PASS=...
+# Assignment (slot=serial per line): /boot/config/stave-dev/array-sim.state
+set -uo pipefail
+D=/boot/config/stave-dev
+CFG=$D/array-sim.cfg
+STATEF=$D/array-sim.state
+SUPER=$D/super.dat
+E=/var/local/emhttp
+RUN=/var/local/costrel-sim
+MERGERFS=/usr/local/sbin/mergerfs
+MDSTAT=/proc/mdstat
+SLOTS=""; POOLS=""; LUKS_PASS=""
+# shellcheck disable=SC1090
+[ -r "$CFG" ] && source "$CFG"
+mkdir -p "$RUN"
+
+die() { echo "array-sim: $*" >&2; exit 1; }
+log() { echo "array-sim: $*"; logger -t array-sim "$*" 2>/dev/null; }
+dev_by_serial() { [ -n "$1" ] && [ "$1" != none ] && lsblk -dn -o NAME,SERIAL 2>/dev/null | awk -v s="$1" '$2==s {print $1; exit}'; }
+id_of() { udevadm info -q property -n "/dev/$1" 2>/dev/null | sed -n 's/^ID_SERIAL=//p'; }
+part1() { case "$1" in nvme*) echo "${1}p1" ;; *) echo "${1}1" ;; esac; }
+slot_serial() { [ -f "$STATEF" ] && sed -n "s/^$1=//p" "$STATEF"; }
+slots() { tr ' ' '\n' <<<"$SLOTS" | sed -n 's/^\(disk[0-9]*\)=.*/\1/p'; }
+pools() { tr ' ' '\n' <<<"$POOLS" | grep . ; }
+md() { echo "$*" > /proc/mdcmd; }
+mdv() { sed -n "s/^$1=//p" "$MDSTAT" 2>/dev/null; }
+running() { [ "$(mdv mdState)" = STARTED ]; }
+init_state() { [ -f "$STATEF" ] || tr ' ' '\n' <<<"$SLOTS" | grep . > "$STATEF"; }
+install_mergerfs() {
+  [ -x "$MERGERFS" ] && return 0
+  local t; t=$(ls "$D"/mergerfs-*-static-linux_amd64.tar.gz 2>/dev/null | tail -1)
+  [ -n "$t" ] || die "mergerfs package missing in $D"
+  tar -xzf "$t" -C "$RUN" usr/local/bin/mergerfs usr/local/bin/mergerfs-fusermount
+  install -m 0755 "$RUN/usr/local/bin/mergerfs" "$MERGERFS"
+  install -m 0755 "$RUN/usr/local/bin/mergerfs-fusermount" /usr/local/sbin/mergerfs-fusermount
+}
+blank() { [ -z "$(blkid -p -o value -s PTTYPE "/dev/$1" 2>/dev/null)" ] && [ -z "$(blkid -p -o value -s TYPE "/dev/$1" 2>/dev/null)" ]; }
+mkpart() { sgdisk -o -a 8 -n 1:64:0 -t 1:8300 "/dev/$1" >/dev/null && partprobe "/dev/$1" && udevadm settle; }
+umount_safe() { if mountpoint -q "$1"; then umount "$1" 2>/dev/null || umount -l "$1"; fi; return 0; }
+
+# md driver with our own superblock file (emhttpd loads it with /boot/config/super.dat)
+md_load() {   # fresh module (import counters start at 0) unless the array is running
+  if [ "$(mdv mdState)" = STARTED ]; then
+    [ "$(mdv sbName)" = "$SUPER" ] && return 0
+    die "md array started with another superblock ($(mdv sbName))"
+  fi
+  modprobe -r md-mod 2>/dev/null || rmmod md_mod 2>/dev/null
+  modprobe md-mod super="$SUPER" || die "cannot load md-mod"
+}
+md_unload() {   # back to what emhttpd expects
+  modprobe -r md-mod 2>/dev/null || rmmod md_mod 2>/dev/null
+  modprobe md-mod super=/boot/config/super.dat 2>/dev/null
+}
+md_import() {   # import every slot: assigned + present devices, all others empty (as emhttpd)
+  local i sl s d p
+  for ((i=0; i<30; i++)); do
+    sl="disk$i"; s=""; d=""
+    [ "$i" -ge 1 ] && [ "$i" -le 28 ] && s=$(slot_serial "$sl")
+    [ -n "$s" ] && d=$(dev_by_serial "$s")
+    if [ -n "$d" ] && [ -b "/dev/$(part1 "$d")" ]; then
+      p=$(part1 "$d")
+      md "import $i $d $(cat "/sys/block/$d/$p/start") $(( $(cat "/sys/block/$d/$p/size") / 2 )) 0 $(id_of "$d")"
+    elif [ -n "$d" ]; then
+      md "import $i $d 64 $(( ($(blockdev --getsz "/dev/$d") - 64) / 2 )) 0 $(id_of "$d")"
+    else
+      md "import $i"
+    fi
+  done
+}
+
+# ------------------------------------------------------------------ format
+format_raw() {   # partition + mkfs on the raw device: only blank disks, only before the first start
+  local sl="$1" s d; s=$(slot_serial "$sl"); d=$(dev_by_serial "$s")
+  [ -n "$d" ] || { log "$sl: no device with serial $s"; return 1; }
+  if ! blank "$d"; then return 0; fi
+  mkpart "$d" && mkfs.xfs -q -f "/dev/$(part1 "$d")" && log "$sl: /dev/$(part1 "$d") formatted (xfs)"
+}
+format_pool() {   # format_pool NAME SERIAL FS
+  local n="$1" d fs="$3" p; d=$(dev_by_serial "$2"); [ -n "$d" ] || { log "pool $n: no device $2"; return 1; }
+  blank "$d" || return 0
+  mkpart "$d"; p=$(part1 "$d")
+  case "$fs" in
+    luks:zfs)
+      printf %s "$LUKS_PASS" | cryptsetup luksFormat -q --key-file=- "/dev/$p"
+      printf %s "$LUKS_PASS" | cryptsetup luksOpen --key-file=- "/dev/$p" "$p"
+      zpool create -f -o ashift=12 -O mountpoint="/mnt/$n" "$n" "/dev/mapper/$p"
+      zpool export "$n"; cryptsetup luksClose "$p" ;;
+    xfs) mkfs.xfs -q -f "/dev/$p" ;;
+    *) die "pool fs $fs not supported" ;;
+  esac
+  log "pool $n: /dev/$p formatted ($fs)"
+}
+cmd_format() {
+  init_state
+  local sl i n rest p
+  if running; then   # the "Format" button: unmountable array disks, on the md device
+    for sl in $(slots); do
+      i=${sl#disk}; [ -b "/dev/md${i}p1" ] || continue
+      mountpoint -q "/mnt/$sl" && continue
+      [ -n "$(blkid -p -o value -s TYPE "/dev/md${i}p1" 2>/dev/null)" ] && continue
+      mkfs.xfs -q -f "/dev/md${i}p1" && log "$sl: /dev/md${i}p1 formatted (xfs)"
+      mkdir -p "/mnt/$sl"; mount -t xfs -o noatime,nouuid "/dev/md${i}p1" "/mnt/$sl"
+    done
+    union_umount; union_mount; write_state
+    return
+  fi
+  for sl in $(slots); do format_raw "$sl"; done
+  for p in $(pools); do n=${p%%=*}; rest=${p#*=}; format_pool "$n" "${rest%%:*}" "${rest#*:}"; done
+}
+
+# ------------------------------------------------------------------ state files
+ini() { printf '%s="%s"\n' "$1" "$2"; }
+fs_kb() { df -k --output="$2" "$1" 2>/dev/null | tail -1 | tr -d ' '; }
+slot_name() { case "$1" in 0) echo parity ;; 29) echo parity2 ;; *) echo "disk$1" ;; esac; }
+write_state() {
+  local started=0; running && started=1
+  [ -f "$RUN/var.ini.orig" ] || cp "$E/var.ini" "$RUN/var.ini.orig"
+  [ -f "$RUN/disks.ini.orig" ] || cp "$E/disks.ini" "$RUN/disks.ini.orig"
+  local tmp="$RUN/disks.ini.new" i n st d mp fss col spd nmnt=0 unm=""
+  : > "$tmp"
+  local width; width=$(mdv sbNumDisks); width=${width:-2}
+  for ((i=0; i<30; i++)); do
+    n=$(slot_name "$i")
+    # like emhttpd: parity slots always, data slots up to the array width or when assigned
+    if [ "$i" -ne 0 ] && [ "$i" -ne 29 ] && [ "$i" -ge "$((width-1))" ] && [ -z "$(slot_serial "$n")" ]; then continue; fi
+    st=$(mdv "rdevStatus.$i"); d=$(mdv "rdevName.$i"); mp="/mnt/$n"; fss="-"
+    spd=$(cat "$RUN/spin.$n" 2>/dev/null || echo 0)
+    if [ "$started" = 1 ] && [ "$i" -ne 0 ] && [ "$i" -ne 29 ] && [ -b "/dev/md${i}p1" ]; then
+      if mountpoint -q "$mp"; then fss=Mounted; nmnt=$((nmnt+1))
+      else fss="Unmountable: unsupported or no file system"; unm="$unm$i,"; fi
+    fi
+    case "$st" in
+      DISK_OK) col=green-on; [ "$spd" = 1 ] && col=green-blink ;;
+      DISK_NP|DISK_NP_DSBL) col=grey-off ;;
+      DISK_NEW|DISK_INVALID|DISK_WRONG|DISK_DSBL_NEW) col=blue-on ;;
+      *) col=red-off ;;
+    esac
+    {
+      echo "[\"$n\"]"
+      ini idx "$i"; ini name "$n"; ini device "$d"; ini id "$(mdv "rdevId.$i")"; ini idSb "$(mdv "diskId.$i")"
+      ini size "$(mdv "rdevSize.$i")"; ini transport "$( [ -n "$d" ] && echo ata)"; ini rotational 1
+      ini spundown "$spd"; ini status "$st"; ini type "$( { [ "$i" = 0 ] || [ "$i" = 29 ]; } && echo Parity || echo Data)"
+      ini color "$col"; ini fsType "$( [ "$i" -ne 0 ] && [ "$i" -ne 29 ] && echo xfs)"; ini fsStatus "$fss"
+      ini fsMountpoint "$( [ "$fss" = Mounted ] && echo "$mp")"
+      ini fsSize "$( [ "$fss" = Mounted ] && fs_kb "$mp" size)"; ini fsFree "$( [ "$fss" = Mounted ] && fs_kb "$mp" avail)"
+      ini fsUsed "$( [ "$fss" = Mounted ] && fs_kb "$mp" used)"
+      ini numReads "$(mdv "rdevReads.$i")"; ini numWrites "$(mdv "rdevWrites.$i")"; ini numErrors "$(mdv "rdevNumErrors.$i")"
+      ini exportable no; ini state "$( [ "$started" = 1 ] && echo STARTED || echo STOPPED)"
+    } >> "$tmp"
+  done
+  local p rest pd pidx=31
+  for p in $(pools); do
+    n=${p%%=*}; rest=${p#*=}; pd=$(dev_by_serial "${rest%%:*}")
+    {
+      echo "[\"$n\"]"
+      ini idx "$pidx"; ini name "$n"; ini device "$pd"; ini id "${pd:+$(id_of "$pd")}"; ini transport ata
+      ini rotational 0; ini spundown 0; ini status "$( [ -n "$pd" ] && echo DISK_OK || echo DISK_NP_MISSING)"; ini type Cache
+      ini color green-on; ini fsType "${rest#*:}"; ini fsStatus "$(mountpoint -q "/mnt/$n" && echo Mounted || echo -)"
+      ini fsMountpoint "/mnt/$n"; ini fsSize "$(fs_kb "/mnt/$n" size)"; ini fsFree "$(fs_kb "/mnt/$n" avail)"
+      ini luksState "$( [[ "${rest#*:}" == luks:* ]] && echo 1 || echo 0)"
+      ini state "$( [ "$started" = 1 ] && echo STARTED || echo STOPPED)"
+    } >> "$tmp"
+    pidx=$((pidx+1))
+  done
+  awk '/^\[/ {keep = ($0 == "[\"flash\"]")} keep' "$RUN/disks.ini.orig" >> "$tmp"
+  mv "$tmp" "$E/disks.ini"
+  # var.ini: emhttpd's file, md*/sb* keys straight from /proc/mdstat, plus the fs keys
+  local scount=0; [ "$started" = 1 ] && scount=$(ls -d /mnt/user/*/ 2>/dev/null | wc -l)
+  { grep -E '^(md|sb)[A-Za-z0-9]*=' "$MDSTAT" | sed 's/=\(.*\)$/="\1"/'
+    ini fsState "$( [ "$started" = 1 ] && echo Started || echo Stopped)"; ini fsNumMounted "$nmnt"
+    ini fsUnmountableMask "${unm%,}"; ini fsNumUnmountable "$(tr -cd , <<<"$unm" | wc -c)"
+    ini shareCount "$scount"
+  } > "$RUN/var.override"
+  awk 'NR==FNR { j=index($0,"="); val[substr($0,1,j-1)]=$0; next }
+       { j=index($0,"="); k=substr($0,1,j-1); if (k in val) { print val[k]; seen[k]=1 } else print }
+       END { for (k in val) if (!(k in seen)) print val[k] }' "$RUN/var.override" "$RUN/var.ini.orig" > "$RUN/var.ini.new"
+  mv "$RUN/var.ini.new" "$E/var.ini"
+  # shares.ini: one section per top-level directory of /mnt/user, settings from shares/<name>.cfg
+  : > "$RUN/shares.ini.new"
+  if [ "$started" = 1 ]; then
+    local sh c
+    for sh in /mnt/user/*/; do
+      [ -d "$sh" ] || continue; sh=$(basename "$sh"); c="/boot/config/shares/$sh.cfg"
+      {
+        echo "[\"$sh\"]"; ini name "$sh"; ini nameOrig "$sh"; ini comment "$(cv "$c" shareComment)"
+        ini allocator "$(cv "$c" shareAllocator)"; ini splitLevel "$(cv "$c" shareSplitLevel)"; ini floor "$(cv "$c" shareFloor)"
+        ini include "$(cv "$c" shareInclude)"; ini exclude "$(cv "$c" shareExclude)"; ini useCache "$(cv "$c" shareUseCache)"
+        ini cachePool "$(cv "$c" shareCachePool)"; ini cachePool2 "$(cv "$c" shareCachePool2)"; ini cow "$(cv "$c" shareCOW)"
+        ini export "$(cv "$c" shareExport)"; ini exclusive no; ini color green-on
+      } >> "$RUN/shares.ini.new"
+    done
+  fi
+  mv "$RUN/shares.ini.new" "$E/shares.ini"
+}
+cv() { sed -n "s/^$2=\"\(.*\)\"$/\1/p" "$1" 2>/dev/null; }
+
+# ------------------------------------------------------------------ mounts
+union_mount() {
+  local disks="" pls="" sl p n
+  for sl in $(slots); do mountpoint -q "/mnt/$sl" && disks="$disks:/mnt/$sl"; done
+  for p in $(pools); do n=${p%%=*}; mountpoint -q "/mnt/$n" && pls="$pls:/mnt/$n"; done
+  disks=${disks#:}
+  [ -n "$disks" ] || { log "no array disk mounted - no user shares"; return; }
+  local o="allow_other,category.create=epmfs,cache.files=off,dropcacheonclose=true,inodecalc=path-hash"
+  mkdir -p /mnt/user /mnt/user0
+  "$MERGERFS" -o "$o,fsname=shfs" "$disks$pls" /mnt/user
+  "$MERGERFS" -o "$o,fsname=shfs0" "$disks" /mnt/user0
+}
+union_umount() { umount_safe /mnt/user; umount_safe /mnt/user0; }
+event() { log "event $1"; /usr/local/sbin/emhttp_event "$1" >/dev/null 2>&1 || log "event $1: handler failed"; }
+pools_up() {
+  local p n rest pd pp
+  for p in $(pools); do
+    n=${p%%=*}; rest=${p#*=}; pd=$(dev_by_serial "${rest%%:*}"); [ -n "$pd" ] || { log "pool $n: device missing"; continue; }
+    pp=$(part1 "$pd"); mkdir -p "/mnt/$n"
+    case "${rest#*:}" in
+      luks:zfs) [ -e "/dev/mapper/$pp" ] || printf %s "$LUKS_PASS" | cryptsetup luksOpen --key-file=- "/dev/$pp" "$pp"
+                zpool list "$n" >/dev/null 2>&1 || zpool import -d /dev/mapper -o cachefile=none "$n" >/dev/null 2>&1 || log "pool $n: import failed" ;;
+      xfs) mountpoint -q "/mnt/$n" || mount -t xfs -o noatime "/dev/$pp" "/mnt/$n" || log "pool $n: mount failed" ;;
+    esac
+  done
+}
+pools_down() {
+  local p n rest pd
+  for p in $(pools); do
+    n=${p%%=*}; rest=${p#*=}; pd=$(dev_by_serial "${rest%%:*}")
+    case "${rest#*:}" in
+      luks:zfs) zpool export "$n" 2>/dev/null; [ -n "$pd" ] && cryptsetup luksClose "$(part1 "$pd")" 2>/dev/null ;;
+      *) umount_safe "/mnt/$n" ;;
+    esac
+  done
+}
+
+cmd_start() {
+  local want="${1:-}" i
+  [ -n "$SLOTS" ] || die "no configuration ($CFG)"
+  init_state; install_mergerfs
+  for ((i=0; i<90; i++)); do grep -q '^mdState=' "$E/var.ini" 2>/dev/null && break; sleep 1; done   # boot: emhttpd first
+  if pgrep -x emhttpd >/dev/null; then log "stopping emhttpd (the simulation owns the state files now)"; pkill -x emhttpd; sleep 1; fi
+  running && { log "already started"; return 0; }
+  md_load
+  md_import
+  local st; st=$(mdv mdState)
+  log "md state after import: $st (missing $(mdv mdNumMissing), wrong $(mdv mdNumWrong), invalid $(mdv mdNumInvalid), disabled $(mdv mdNumDisabled), new $(mdv mdNumNew))"
+  case "$st" in
+    STOPPED|NEW_ARRAY) ;;
+    ERROR:*) write_state; log "array cannot be started: $st"; return 3 ;;
+    *) if [ "$want" != "$st" ]; then write_state; log "array not started: state $st needs confirmation (array-sim start $st)"; return 3; fi ;;
+  esac
+  event starting
+  md "start $st" || { write_state; log "md start $st failed"; return 1; }
+  running || { write_state; log "md did not start (state $(mdv mdState))"; return 1; }
+  event array_started
+  local sl
+  for sl in $(slots); do
+    i=${sl#disk}; mkdir -p "/mnt/$sl"
+    [ -b "/dev/md${i}p1" ] || continue
+    if [ "$(blkid -p -o value -s TYPE "/dev/md${i}p1" 2>/dev/null)" = xfs ]; then
+      mount -t xfs -o noatime,nouuid "/dev/md${i}p1" "/mnt/$sl" || log "$sl: mount failed"
+    else
+      log "$sl: Unmountable (no file system) - array-sim format formats it"
+    fi
+  done
+  pools_up
+  union_mount
+  write_state
+  event disks_mounted
+  event svcs_restarted
+  event started
+  log "array started ($st)"
+}
+cmd_stop() {
+  if running; then
+    event stopping; event stopping_svcs; event unmounting_disks
+    union_umount
+    local sl; for sl in $(slots); do umount_safe "/mnt/$sl"; done
+    pools_down
+    event stopping_array
+    md stop
+    write_state
+    event stopped
+  else
+    union_umount; pools_down
+  fi
+  md_unload
+  rm -f "$RUN/var.ini.orig" "$RUN/disks.ini.orig"
+  log "array stopped; starting emhttpd again"
+  pgrep -x emhttpd >/dev/null || /usr/local/sbin/emhttp >/dev/null 2>&1 &
+}
+cmd_assign() {
+  local sl="disk${1:?disk number}" s="${2:?serial or none}"
+  running && die "stop the array first"
+  init_state
+  [ "$s" = none ] && s=""
+  if grep -q "^$sl=" "$STATEF"; then sed -i "s/^$sl=.*/$sl=$s/" "$STATEF"; else echo "$sl=$s" >> "$STATEF"; fi
+  log "$sl assigned: ${s:-none}"
+}
+cmd_newconfig() {
+  running && die "stop the array first"
+  modprobe -r md-mod 2>/dev/null || rmmod md_mod 2>/dev/null
+  rm -f "$SUPER"
+  modprobe md-mod super="$SUPER"
+  log "New Config: superblock reset, assignments kept - next start is NEW_ARRAY"
+}
+cmd_errors() {
+  local i="${1:?disk number}" k
+  case "${2:-}" in read) k=rderror ;; write) k=wrerror ;; *) die "errors N read|write" ;; esac
+  running || die "array not started"
+  md "set $k $i"; log "disk$i: md simulates ${2} errors"
+}
+cmd_spin() {
+  local sl="disk${1:?disk number}" st="${2:?up|down}" d
+  case "$st" in
+    up) echo 0 > "$RUN/spin.$sl" ;;
+    down) echo 1 > "$RUN/spin.$sl"; d=$(mdv "rdevName.${1}"); [ -n "$d" ] && hdparm -y "/dev/$d" >/dev/null 2>&1 ;;
+    *) die "up|down" ;;
+  esac
+  write_state; log "$sl spin $st"
+}
+cmd_status() {
+  echo "md: $(mdv mdState)  (superblock $(mdv sbName))   emhttpd: $(pgrep -x emhttpd >/dev/null && echo running || echo stopped)"
+  echo "missing=$(mdv mdNumMissing) wrong=$(mdv mdNumWrong) invalid=$(mdv mdNumInvalid) disabled=$(mdv mdNumDisabled) new=$(mdv mdNumNew)"
+  awk -F'"' '/^\[/ {s=$2} /^device=/ {d=$2} /^status=/ {st=$2} /^fsStatus=/ {f=$2} /^numErrors=/ {e=$2}
+             /^state=/ {printf "  %-8s %-5s %-16s %-12s errors=%s\n", s, d, st, f, e}' "$E/disks.ini"
+  local m; for m in /mnt/user /mnt/user0; do findmnt -n -o TARGET,SOURCE,FSTYPE "$m" 2>/dev/null; done
+}
+
+case "${1:-status}" in
+  format) cmd_format ;;
+  start) cmd_start "${2:-}" ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  assign) cmd_assign "${2:-}" "${3:-}" ;;
+  newconfig) cmd_newconfig ;;
+  errors) cmd_errors "${2:-}" "${3:-}" ;;
+  spin) cmd_spin "${2:-}" "${3:-}" ;;
+  *) sed -n '2,32p' "$0"; exit 2 ;;
+esac

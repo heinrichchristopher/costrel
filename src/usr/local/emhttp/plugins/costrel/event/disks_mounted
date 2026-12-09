@@ -1,0 +1,11 @@
+#!/bin/bash
+# costrel - the array started: the disks run now, so the watches can be set without waking one
+# (docs/ANNAHMEN.md, A10), and the inventory scans every disk (KONZEPT: Array-Start). In the
+# background: emhttpd waits for this script, and with a cold cache setting the watches takes about
+# a minute. No sources: costrel-watch logs that and ends. A failed array check refuses the
+# inventory (logged once). The cron file is checked again (Shive: update_cron can lose it).
+S=/usr/local/emhttp/plugins/costrel/scripts
+rm -f /var/local/costrel/array-stopping
+setsid bash -c "$S/costrel-watch start --now; $S/costrel-inventory --all" </dev/null >/dev/null 2>&1 &
+php /usr/local/emhttp/plugins/costrel/include/cli.php cron-write >/dev/null 2>&1
+exit 0

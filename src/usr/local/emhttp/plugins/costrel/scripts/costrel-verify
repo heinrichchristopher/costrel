@@ -1,0 +1,93 @@
+#!/bin/bash
+# costrel-verify - verify of one cold disk (docs/KONZEPT.md, Prüflauf): every file of its units
+# compared with the array by checksum, the disk mounted read-only. JSON summary on stdout, log on
+# stderr and in /var/log/costrel/verify.log. Differences are listed, never repaired.
+#
+#   costrel-verify <disk> [--restart] [--wait] [--keep]
+#       <disk>: label or id of an active cold disk; it must be attached.
+#       continues an unfinished verify; --restart begins again with every unit
+#       --wait  wait for a running run, verify or restore (one at a time) instead of exit 75
+#       --keep  leave the disk attached and spinning afterwards (by hand, tests)
+#   costrel-verify stop <disk>   stop it now; the next verify continues where it stopped
+#   costrel-verify show <disk>   progress, the last complete verify and every difference (JSON)
+#   costrel-verify discard <disk>  drop the open verify: the next one starts from the beginning; a
+#                                verify of the disk that runs is stopped first and waited for. The
+#                                last complete verify stays.
+#
+# Checks before the disk is touched: those of the run (lib/attach.sh) - the array check too, a
+# missing disk would make every file of it look deleted.
+# Exit 0 ok / stopped, 1 error or refused, 3 differences found, 75 another run, verify or restore.
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+# shellcheck source=lib/attach.sh
+source "$HERE/lib/attach.sh"
+# shellcheck source=lib/run.sh
+source "$HERE/lib/run.sh"
+# shellcheck source=lib/verify.sh
+source "$HERE/lib/verify.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/verify.log"
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_WHAT=verify
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_FAILED="not verified"
+
+case "${1:-}" in
+  stop) cd_stop "${2:-}"; exit 0 ;;
+  show)
+    d=$(cd_disk_json "${2:-}"); [ -n "$d" ] || die "verify: unknown disk"
+    $COSTREL_CLI verify-show "$(jq -r .id <<<"$d")"; exit $? ;;
+  discard)
+    d=$(cd_disk_json "${2:-}"); [ -n "$d" ] || die "verify: unknown disk"
+    id=$(jq -r .id <<<"$d"); label=$(jq -r .label <<<"$d")
+    if [ -f "$CD_ACTIVE" ] && [ "$(jq -r .disk "$CD_ACTIVE")" = "$id" ] && [ "$(jq -r '.kind // "run"' "$CD_ACTIVE")" = verify ]; then
+      pid=$(jq -r .pid "$CD_ACTIVE")
+      ( cd_stop "$id" ) || true   # it may just have ended
+      # its end writes the state (verify-finish): discard after it
+      while [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; do sleep 2; done
+    fi
+    r=$($COSTREL_CLI verify-discard "$id") || die "verify: the open verify of $label could not be discarded"
+    if [ "$(jq -r .discarded <<<"$r")" = true ]; then log "verify: the open verify of $label was discarded; the next one starts from the beginning"
+    else log "verify: $label has no open verify"; fi
+    exit 0 ;;
+  ''|-*) sed -n '2,19p' "$0"; exit 1 ;;
+esac
+
+REF="$1"; shift
+WAIT=0; KEEP=0; RESTART=()
+while [ $# -gt 0 ]; do case "$1" in
+  --wait) WAIT=1 ;; --keep) KEEP=1 ;; --restart) RESTART=(--restart) ;;
+  *) die "verify: unknown option $1" ;; esac; shift; done
+
+cd_lookup "$REF"
+cd_lock "$WAIT"
+cd_array_check
+cd_find
+src=$($COSTREL_CLI source-list | jq -r --arg s "$(jq -r .source <<<"$D")" '.[$s].share // empty')
+[ -n "$src" ] && [ -d "/mnt/user/$src" ] && [ -n "$(ls -A "/mnt/user/$src" 2>/dev/null)" ] || cd_refuse "the source share /mnt/user/$src is missing or empty"
+
+cd_mount ro
+run_disk_present() { cd_present; }
+cd_active
+
+trap 'RUN_STOP=1; run_reap' TERM INT
+log "verify: $LABEL [$ID] on /dev/$DEVNAME mounted read-only at $MNT"
+T0=$(date +%s)
+verify_disk "$ID" "$MNT" "${RESTART[@]}"; rc=$?
+[ $rc = 0 ] || VERIFY_STATUS=error
+trap - TERM INT
+
+cd_unmount || VERIFY_STATUS=error
+# shellcheck disable=SC2034  # read by cd_job_note in lib/attach.sh
+MIN=$(cd_duration "$T0")
+case "$VERIFY_STATUS" in
+  ok|stopped|differs) [ $KEEP = 1 ] || cd_detach ;;     # read-only: nothing to keep it for
+esac
+[ -n "$VERIFY_SUMMARY" ] || VERIFY_SUMMARY=$(jq -nc --arg s "${VERIFY_STATUS:-error}" --arg d "$ID" --arg l "$LABEL" '{disk:$d, label:$l, status:$s}')
+cd_job_note "$VERIFY_SUMMARY" "${VERIFY_STATUS:-error}"
+cd_history_end "${VERIFY_STATUS:-error}" "$VERIFY_SUMMARY" "$T0"
+jq -c --arg s "${VERIFY_STATUS:-error}" '.status = $s' <<<"$VERIFY_SUMMARY"
+case "$VERIFY_STATUS" in ok|stopped) exit 0 ;; differs) exit 3 ;; *) exit 1 ;; esac

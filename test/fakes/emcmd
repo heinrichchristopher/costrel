@@ -1,0 +1,17 @@
+#!/bin/bash
+# test fake for Unraid's emcmd: Add Share writes the share cfg, Delete removes it (export as given, default "e" here
+# to prove Costrel turns it off), changeShareSecurity[NFS] set the export. Calls go to $FAKE_EMCMD_LOG;
+# FAKE_EMCMD_OFF=1: emhttpd refuses everything.
+[ -z "${FAKE_EMCMD_OFF:-}" ] || exit 1
+echo "$1" >> "${FAKE_EMCMD_LOG:-/tmp/emcmd.log}"
+q() { sed -n "s/.*[&?]$1=\([^&]*\).*/\1/p" <<<"&$2"; }
+f=/boot/config/shares/$(q shareName "$1").cfg
+case "$1" in
+  cmdEditShare=Delete*)   # emhttpd: only a share with a folder ("does not exist"), all of them empty
+    n=$(q shareName "$1"); ds=(/mnt/disk*/"$n"); [ -d "${ds[0]}" ] || exit 1
+    for d in "${ds[@]}"; do [ -z "$(ls -A "$d")" ] || exit 1; done
+    rmdir "${ds[@]}" && rm -f "$f" ;;
+  cmdEditShare=Add*) printf 'shareExport="%s"\nshareExportNFS="-"\n' "${FAKE_EMCMD_EXPORT:-e}" > "$f" ;;
+  changeShareSecurity=*) sed -i "s/^shareExport=.*/shareExport=\"$(q shareExport "$1")\"/" "$f" ;;
+  changeShareSecurityNFS=*) sed -i "s/^shareExportNFS=.*/shareExportNFS=\"$(q shareExportNFS "$1")\"/" "$f" ;;
+esac

@@ -1,0 +1,17 @@
+Menu="Costrel:3"
+Title="Restore"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/costrel/include/head.php'; ?>
+<div class="costrel" id="costrel-restore">
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-life-ring"></i> <?=costrel_t('Restore')?></h3><a class="costrel-ico" title="<?=htmlspecialchars(costrel_t('Refresh'), ENT_QUOTES)?>" onclick="CostrelRestore.refresh()"><i class="fa fa-refresh"></i></a></div>
+    <div id="cr-r-head"><?=costrel_t('loading…')?></div>
+  </div>
+  <div id="cr-r-plan"></div>
+  <div id="cr-r-finish"></div>
+  <div id="cr-r-done"></div>
+</div>
+<script src="<?=costrel_asset('js/costrel-restore.js')?>"></script>
+<script>$(function(){ CostrelRestore.init(); });</script>

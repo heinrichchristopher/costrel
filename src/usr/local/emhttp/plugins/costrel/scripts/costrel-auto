@@ -1,0 +1,138 @@
+#!/bin/bash
+# costrel-auto - the automation (docs/KONZEPT.md, Phasen: 2; decisions in include/auto.php).
+# Log: /var/log/costrel/auto.log.
+#
+#   costrel-auto <disk>      what plugging in starts (queued by costrel-trigger through "at now"):
+#                            one at a time (two docks: the second waits), only while the disk is
+#                            still attached; a ready restore -> costrel-restore; a restore not
+#                            ready -> notice; else costrel-run, then costrel-verify when due
+#                            (VERIFY_AUTO_DAYS)
+#   costrel-auto seen <disk> a cold disk was plugged in while AUTO_RUN is off: the history notes it
+#                            (costrel-trigger queues it; "last plugged in")
+#   costrel-auto array-stop  the array stops (event/stopping, event/unmounting_disks): a running
+#                            run, verify or restore is stopped (it keeps /mnt/user busy) and waited
+#                            for up to 60 s; queued jobs end quietly until the array runs again
+#   costrel-auto cron        every 15 min: with the array started and its check passed, the
+#                            opportunistic inventory (only disks that spin anyway) and the
+#                            watcher's restart (only once every disk spins, ANNAHMEN A10)
+#   costrel-auto remind      once a day: reminders (pending too long, not plugged in, old inventory)
+#
+# Exit 0 done / nothing to do, 1 error; <disk>: the exit code of the run, verify or restore.
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+# shellcheck source=lib/attach.sh
+source "$HERE/lib/attach.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/auto.log"
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_WHAT=auto
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_FAILED="not started"
+STOPPING="$COSTREL_VAR/array-stopping"
+
+started() { [ "$($COSTREL_CLI array-state | jq -r .md_state)" = STARTED ]; }
+
+# ---- plugged in -----------------------------------------------------------------------------
+# plug <status> [reason]: the plug-in in the history (what it started)
+plug() {
+  jq -nc --arg r "${2:-}" 'if $r == "" then {} else {reason: $r} end' | $COSTREL_CLI history-add plug "$ID" "$1" >/dev/null 2>&1 \
+    || log "auto: the history could not be written"
+}
+job() {
+  local plan action verify rc out st v
+  cd_lookup "$1"
+  [ -e "$STOPPING" ] && { log "auto: $LABEL: the array is stopping - nothing started"; exit 0; }
+  exec 6>"$COSTREL_VAR/locks/auto"
+  flock 6
+  [ -e "$STOPPING" ] && { log "auto: $LABEL: the array is stopping - nothing started"; exit 0; }
+  # the partition's by-id link comes a moment after the disk
+  udevadm settle -t 30 >/dev/null 2>&1 || true
+  v=$("$HERE/costrel-setup" list | jq -c --arg s "$SERIAL" '[.[] | select(.serial == $s and .content == "active")] | .[0] // empty') \
+    || { log "auto: $LABEL: the attached disks could not be read"; exit 1; }
+  [ -n "$v" ] || { log "auto: $LABEL is not attached (any more) - nothing to do"; plug gone; exit 0; }
+  plan=$($COSTREL_CLI auto-plan "$ID") || { log "auto: $LABEL: no decision"; exit 1; }
+  action=$(jq -r .action <<<"$plan"); verify=$(jq -r .verify <<<"$plan")
+  case "$action" in
+    restore)
+      log "auto: $LABEL plugged in - restore"
+      plug restore
+      "$HERE/costrel-restore" "$ID" --wait >/dev/null 6>&-; rc=$?
+      exit $rc ;;
+    wait)
+      log "auto: $LABEL plugged in - nothing started: $(jq -r .why <<<"$plan")"
+      plug wait "$(jq -r .why <<<"$plan")"
+      cd_notify warning "Costrel: $LABEL plugged in, nothing started" "$(jq -r .why <<<"$plan")"
+      exit 0 ;;
+    run) plug run ;;
+    *) log "auto: $LABEL: unknown action $action"; exit 1 ;;
+  esac
+  if [ "$verify" = true ]; then
+    log "auto: $LABEL plugged in - run, then verify ($(jq -r .why <<<"$plan"))"
+    out=$("$HERE/costrel-run" "$ID" --wait --keep 6>&-); rc=$?
+    st=$(jq -r '.status // empty' <<<"$out" 2>/dev/null)
+    case "$st" in
+      ok|warning) "$HERE/costrel-verify" "$ID" --wait >/dev/null 6>&-; rc=$? ;;
+      *) log "auto: $LABEL: run ${st:-failed} - no verify" ;;
+    esac
+    exit $rc
+  fi
+  log "auto: $LABEL plugged in - run"
+  "$HERE/costrel-run" "$ID" --wait >/dev/null 6>&-
+}
+
+# ---- the array stops ------------------------------------------------------------------------
+array_stop() {
+  local pid i kind label
+  touch "$STOPPING"
+  [ -f "$CD_ACTIVE" ] || return 0
+  pid=$(jq -r '.pid // empty' "$CD_ACTIVE" 2>/dev/null)
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -E 'costrel-(run|verify|restore)' >/dev/null || return 0
+  kind=$(jq -r '.kind // "run"' "$CD_ACTIVE"); label=$(jq -r '.label // "?"' "$CD_ACTIVE")
+  log "auto: the array stops - stopping the $kind of $label"
+  kill -TERM "$pid" 2>/dev/null || return 0
+  for ((i = 0; i < 600; i++)); do
+    [ -e "/proc/$pid" ] || { log "auto: the $kind of $label ended"; return 0; }
+    sleep 0.1
+  done
+  log "auto: the $kind of $label did not end within 60 s"
+}
+
+# ---- every 15 minutes -----------------------------------------------------------------------
+cron() {
+  # one at a time (a cron file left in two places would start it twice)
+  exec 8>"$COSTREL_VAR/locks/cron"; flock -n 8 || exit 0
+  started || exit 0
+  [ -e "$STOPPING" ] && exit 0
+  # an array that fails the check is a case for the run's alert and the restore, not for a scan
+  $COSTREL_CLI array-check >/dev/null || exit 0
+  "$HERE/costrel-inventory" >/dev/null 2>&1 8>&-
+  "$HERE/costrel-watch" start --cron >/dev/null 2>&1 8>&-
+  exit 0
+}
+
+# ---- once a day -----------------------------------------------------------------------------
+remind() {
+  local notes n i
+  exec 8>"$COSTREL_VAR/locks/remind"; flock -n 8 || exit 0
+  notes=$($COSTREL_CLI remind) || { log "auto: reminders could not be computed"; exit 1; }
+  n=$(jq length <<<"$notes")
+  for ((i = 0; i < n; i++)); do
+    log "auto: reminder: $(jq -r --argjson i $i '.[$i] | .subject + " - " + (.text | gsub("<br>"; "; "))' <<<"$notes")"
+    cd_notify "$(jq -r --argjson i $i '.[$i].level' <<<"$notes")" "$(jq -r --argjson i $i '.[$i].subject' <<<"$notes")" \
+              "$(jq -r --argjson i $i '.[$i].text' <<<"$notes")"
+  done
+  exit 0
+}
+
+case "${1:-}" in
+  seen) cd_lookup "${2:-}"; log "auto: $LABEL plugged in - nothing started (AUTO_RUN is off)"; plug off; exit 0 ;;
+  array-stop) array_stop; exit 0 ;;
+  cron) cron ;;
+  remind) remind ;;
+  ''|-*) sed -n '2,20p' "$0"; exit 1 ;;
+  *) job "$1"; exit $? ;;
+esac

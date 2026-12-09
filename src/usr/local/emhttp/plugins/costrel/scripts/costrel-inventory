@@ -1,0 +1,101 @@
+#!/bin/bash
+# costrel-inventory - array inventory: lists the source files on each array disk.
+#
+#   costrel-inventory            scan the disks that run anyway and whose scan is older than
+#                                INVENTORY_MAX_AGE_H (cron, every 15 min); never wakes a disk
+#   costrel-inventory --all      every running disk, regardless of age (array start, button)
+#   costrel-inventory --force    every mounted disk, sleeping ones too (spins them up)
+#   costrel-inventory ... diskN  only these slots
+#   costrel-inventory --all --accept=diskN   the end of a restore (costrel-restore finish): the new
+#                                disk in diskN becomes the one the inventory knows; it is scanned
+#   --wait                       wait for another inventory to end (else exit 75 at once)
+#   --report                     the button in the WebUI: what it does goes to inventory-last.json
+#                                (RAM): pid and start at once, at the end the slots read, changed,
+#                                failed and the exit code; the WebUI shows "running" and the result
+#
+# Refused while the array check fails (missing, replaced, unmountable or empty disk): scanning then
+# would overwrite what the inventory knows about the failed disk. Exit 0 ok, 1 error, 3 refused,
+# 75 another inventory, or a run, verify or restore is active (it holds the lock: attach.sh cd_lock;
+# the cron round scans after it). Called by such a job (COSTREL_INV_HELD=1) it scans without the lock.
+set -uo pipefail
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+costrel_dirs
+
+wait=0; report=0; args=()
+for a in "$@"; do case "$a" in --wait) wait=1 ;; --report) report=1 ;; *) args+=("$a") ;; esac; done
+set -- "${args[@]}"
+# the report (--report): written at the start and on every way out, whatever ends the scan
+REPORT="$COSTREL_VAR/inventory-last.json"; R_START=$(date +%s); R_READ=(); R_FAILED=(); R_CHANGED=(); R_REFUSED=0
+report() {   # <exit code or "">: "" = still running
+  [ $report = 1 ] || return 0
+  jq -n --argjson pid $$ --argjson started "$R_START" --argjson finished "$([ -n "$1" ] && date +%s || echo 0)" \
+    --argjson rc "${1:-null}" --argjson refused "$R_REFUSED" \
+    --arg read "${R_READ[*]}" --arg failed "${R_FAILED[*]}" --arg changed "${R_CHANGED[*]}" \
+    '{pid: $pid, started: $started, finished: $finished, rc: $rc, refused: ($refused == 1),
+      read: ($read | split(" ") | map(select(. != ""))), failed: ($failed | split(" ") | map(select(. != ""))),
+      changed: ($changed | split(" ") | map(select(. != "")))}' > "$REPORT.tmp" && mv -f "$REPORT.tmp" "$REPORT"
+}
+report ""
+trap 'report $?' EXIT
+if [ "${COSTREL_INV_HELD:-}" != 1 ]; then
+  exec 9>"$COSTREL_VAR/locks/inventory"
+  if [ $wait = 1 ]; then flock 9
+  else flock -n 9 || { log "inventory: another inventory, or a run, verify or restore is active"; exit 75; }; fi
+fi
+
+accept=()
+for a in "$@"; do case "$a" in --accept=*) accept+=("$a") ;; esac; done
+plan=$($COSTREL_CLI inventory-plan "$@" 2>"$COSTREL_VAR/tmp/inventory-plan.err"); rc=$?
+why=$(tr '\n' ';' < "$COSTREL_VAR/tmp/inventory-plan.err" | sed 's/;$//; s/;/; /g'); rm -f "$COSTREL_VAR/tmp/inventory-plan.err"
+if [ $rc = 3 ]; then R_REFUSED=1; log "inventory refused: ${why:-the array check failed}"; exit 3; fi
+[ $rc = 0 ] || die "inventory: no plan (rc $rc): $why"
+
+mapfile -t shares < <($COSTREL_CLI source-shares)
+[ ${#shares[@]} -gt 0 ] || { log "inventory: no sources configured"; exit 0; }
+
+fail=0; pairs=(); scanned=(); started=()
+while IFS=$'\t' read -r slot mnt; do
+  [ -n "$slot" ] || continue
+  # a mount point without its disk is an empty folder on the RAM disk: never list that as "empty"
+  mountpoint -q "$mnt" || { log "inventory: $slot is not mounted at $mnt"; R_FAILED+=("$slot"); fail=1; continue; }
+  dirs=()
+  for s in "${shares[@]}"; do [ -d "$mnt/$s" ] && dirs+=("$mnt/$s"); done
+  tmp="$COSTREL_VAR/tmp/inventory-$slot.nul"
+  t0=$(date +%s)
+  if [ ${#dirs[@]} -gt 0 ]; then
+    # a read error (dying disk) must not become a shorter list: find's status decides
+    find "${dirs[@]}" -xdev -type f -printf '%H\t%s\t%T@\t%b\t%P\0' > "$tmp" 2>"$tmp.err"
+    frc=$?
+  else
+    : > "$tmp"; : > "$tmp.err"; frc=0
+  fi
+  if [ $frc != 0 ]; then
+    log "inventory: $slot could not be read completely (find rc $frc): $(head -c 300 "$tmp.err" | tr '\n' ' ')"
+    R_FAILED+=("$slot"); fail=1; rm -f "$tmp" "$tmp.err"; continue
+  fi
+  rm -f "$tmp.err"
+  log "inventory: $slot listed in $(( $(date +%s) - t0 )) s"
+  pairs+=("$slot" "$tmp"); scanned+=("$tmp"); started+=("--started=$slot:$t0")
+done <<<"$plan"
+
+# one generation for the whole run (the flash is written once)
+if [ ${#pairs[@]} -gt 0 ]; then
+  if res=$($COSTREL_CLI inventory-update "${accept[@]}" "${started[@]}" "${pairs[@]}"); then
+    changed=$(jq -r '.changed | join(" ")' <<<"$res")
+    if [ -n "$changed" ]; then log "inventory: new generation ($changed changed)"; else log "inventory: unchanged"; fi
+    for i in $(seq 0 2 $(( ${#pairs[@]} - 2 ))); do R_READ+=("${pairs[$i]}"); done
+    read -ra R_CHANGED <<<"$changed"
+    # new units get their cold disk right away, not only when a disk is plugged in
+    [ -z "$changed" ] || "$(dirname "$(readlink -f "$0")")/costrel-assign" --no-wake >/dev/null || true
+  else
+    for i in $(seq 0 2 $(( ${#pairs[@]} - 2 ))); do R_FAILED+=("${pairs[$i]}"); done
+    log "inventory: scans not recorded"; fail=1
+  fi
+fi
+rm -f "${scanned[@]}"
+
+# the newest generation onto every disk that runs anyway (also those not scanned now)
+"$(dirname "$(readlink -f "$0")")/costrel-share" || log "inventory: the share costrel is not set up"
+$COSTREL_CLI inventory-copies >/dev/null || log "inventory: copies on the array disks incomplete"
+exit $fail

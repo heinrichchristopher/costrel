@@ -1,0 +1,51 @@
+name: CI
+
+# Lint and the regression suite, in the same Ubuntu 24.04 with the same packages as the local test
+# container (dev/ct.sh): the package list is read from dev/test-image/Containerfile, so the two
+# cannot drift apart. The suite runs as root and writes to /boot, /var and /mnt - the container's.
+on:
+  push:
+    branches: [main, test]
+  pull_request:
+  workflow_call:   # release.yml runs the same checks before it builds
+
+env:
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the test container's packages
+        run: |
+          set -euo pipefail
+          pkgs=$(awk '/--no-install-recommends/ { f = 1; next } /^[[:space:]]*&&/ { f = 0 } f' dev/test-image/Containerfile | tr -d '\\')
+          [ -n "${pkgs//[[:space:]]/}" ] || { echo "::error::no package list in dev/test-image/Containerfile"; exit 1; }
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+      - name: bash -n, shellcheck, php -l, perl -c, JS syntax, xmllint, no '| grep -q'
+        run: bash test/lint.sh
+
+  test:
+    name: Regression suite
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the test container's packages
+        run: |
+          set -euo pipefail
+          pkgs=$(awk '/--no-install-recommends/ { f = 1; next } /^[[:space:]]*&&/ { f = 0 } f' dev/test-image/Containerfile | tr -d '\\')
+          [ -n "${pkgs//[[:space:]]/}" ] || { echo "::error::no package list in dev/test-image/Containerfile"; exit 1; }
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $pkgs
+      - name: test/run.sh (fixtures from a real Unraid 7.4.1, no Unraid needed)
+        run: bash test/run.sh

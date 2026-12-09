@@ -1,0 +1,23 @@
+#!/bin/bash
+# costrel-assign - recomputes the assignment table (units -> cold disks) from the newest array
+# inventory and logs what changed. --dry-run: report only. --no-wake: read no inventory copy from a
+# sleeping disk (the flash and the running disks are enough). Exit 0 ok, 1 error, 2 a set needs a
+# new disk (units unprotected or a disk over its limit).
+set -uo pipefail
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+costrel_dirs
+rep=$($COSTREL_CLI assign "$@") || die "assign: no assignment"
+# names one line each: a newline or tab in a folder name is written as \n, \t
+jq -r 'def e: gsub("\\\\"; "\\\\") | gsub("\n"; "\\n") | gsub("\t"; "\\t") | gsub("\r"; "\\r");
+  to_entries[] | .value as $s | ($s.share) as $sh
+  | (reduce ($s.disks // [])[] as $d ({}; .[$d.id] = $d.label)) as $l
+  | ( ($s.renamed // [])[] | "assign: \($sh): \(.from | e) renamed to \(.to | e) (\(.how)): it keeps its cold disk" ),
+    ( ($s.placed // [])[] | "assign: \($sh): \(.unit | e) -> \($l[.disk] // .disk)" ),
+    ( ($s.moves // [])[] | "assign: \($sh): \(.unit | e) moves \($l[.from] // .from) -> \($l[.to] // .to)" ),
+    ( ($s.unprotected // [])[] | "assign: \($sh): \(. | e) is unprotected" ),
+    ( ($s.warnings // [])[] | "assign: \(.)" )' <<<"$rep" |
+  while IFS= read -r line; do log "$line"; done
+printf '%s\n' "$rep"
+[ "$(jq '[.[] | .need_disk // false] | any' <<<"$rep")" = true ] && exit 2
+exit 0

@@ -1,0 +1,65 @@
+#!/bin/bash
+# costrel-plan - restore plan: what is lost, on which cold disk each part lies, what was never
+# backed up. Lists for the restore and the re-acquire list go to /var/local/costrel/plan/.
+#
+#   costrel-plan                 after a failure: with the array started the plan compares the
+#                                inventory with /mnt/user/<share> (spins the disks up); with the
+#                                array stopped it is provisional, from the inventory on the flash
+#   costrel-plan --probe diskN   what a failure of diskN would mean (touches no disk)
+#
+# Exit 0 plan written, 1 error, 3 no failed disk (use --probe).
+set -uo pipefail
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+costrel_dirs
+# one plan at a time (lib/common.sh); costrel-restore may hold the lock already
+[ "${COSTREL_PLAN_HELD:-}" = 1 ] || plan_lock || die "plan: the plan lock could not be taken"
+
+args=()
+if [ "${1:-}" = --probe ]; then
+  shift
+  [ $# -gt 0 ] || die "plan: --probe needs a slot (diskN)"
+  for s in "$@"; do args+=(--slot "$s"); done
+else
+  chk=$($COSTREL_CLI array-check)
+  mapfile -t slots < <(jq -r 'select(.restore) | .slots[]' <<<"$chk")
+  if [ ${#slots[@]} = 0 ]; then
+    log "plan: no failed disk ($(jq -r .stage <<<"$chk")); --probe diskN shows what a failure would mean"
+    exit 3
+  fi
+  for s in "${slots[@]}"; do args+=(--slot "$s"); done
+  if [ "$($COSTREL_CLI plan-mode)" = present ]; then
+    # what is there today, through the user share (pools included): lost = known minus this
+    i=0
+    while IFS= read -r share; do
+      [ -n "$share" ] || continue
+      f="$COSTREL_VAR/tmp/present-$i.nul"; i=$((i+1))
+      if [ -d "/mnt/user/$share" ]; then
+        find "/mnt/user/$share" -type f -printf '%P\0' > "$f" || die "plan: /mnt/user/$share could not be read completely"
+      else
+        : > "$f"
+      fi
+      args+=(--present "$share" "$f")
+    done < <($COSTREL_CLI source-shares)
+  fi
+fi
+# the reason of a refusal ("disk9 is not in the array inventory") is the line the GUI shows
+rep=$($COSTREL_CLI plan "${args[@]}" 2>"$COSTREL_VAR/tmp/plan.err"); rc=$?
+rm -f "$COSTREL_VAR"/tmp/present-*.nul
+if [ $rc != 0 ]; then
+  why=$(tail -n 1 "$COSTREL_VAR/tmp/plan.err" 2>/dev/null)
+  rm -f "$COSTREL_VAR/tmp/plan.err"
+  die "plan: no plan: ${why:-see above}"
+fi
+rm -f "$COSTREL_VAR/tmp/plan.err"
+jq -r '(.sources[] | "plan: \(.share): lost \(.lost.files) files; " +
+  ([.cold[] | "\(.label) \(.units|length) units/\(.files) files"] | if length > 0 then join(", ") + "; " else "" end) +
+  "not in the cold backup \(.none.files) files; unclear \(.unclear.files)" +
+  (if (.excluded.files // 0) > 0 then "; excluded on purpose \(.excluded.files) files (not backed up)" else "" end) +
+  (if (.after.files // 0) > 0 then "; came after the inventory \(.after.files)" + (if $mode == "slots" then " (slot unknown, not in the plan)" else "" end) else "" end) +
+  (if (.deleted // 0) > 0 then "; deleted after the inventory \(.deleted) (not restored)" else "" end)),
+  (if .journal == false or .journal.complete then empty
+   else "plan: the journal of costrel-watch is incomplete (not running, or started after a scan): files that changed after the last inventory may be missing" end)' \
+  --arg mode "$(jq -r .mode <<<"$rep")" <<<"$rep" |
+  while IFS= read -r l; do log "$l"; done
+printf '%s\n' "$rep"

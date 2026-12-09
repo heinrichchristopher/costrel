@@ -1,0 +1,205 @@
+#!/bin/bash
+# costrel-setup - "set up disk": makes an attached USB disk a cold disk (GPT, one partition, XFS
+# with the lts_5.15 profile, Costrel's files) and registers it. JSON on stdout, log on stderr.
+#
+#   costrel-setup list
+#       every attached disk with the verdict: may it be set up, and if not, why
+#   costrel-setup disk --serial <serial> (--disk <planned disk> | --source <source> --label <label>)
+#                      --confirm <label>
+#       erases the disk with that serial. --confirm must repeat the label. A planned disk keeps its
+#       place in the set; --source/--label adds a new disk at the end of the set.
+#
+# The disk is addressed by its serial, never by /dev/sdX, and checked again right before the first
+# write. Nothing is touched before every check passed; any failure after that rolls back (unmount,
+# wipe the new partition table, remove a disk record made for this setup) and registers nothing.
+# Exit 0 ok, 1 refused or failed.
+set -uo pipefail
+# shellcheck source=lib/common.sh
+source "$(dirname "$(readlink -f "$0")")/lib/common.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/setup.log"
+LTS=/usr/share/xfsprogs/mkfs/lts_5.15.conf
+MOUNT_BASE=/mnt/addons/costrel
+
+# ---- facts of every attached disk (decided by cli setup-check) ----------------------------
+# blkid -p reads the disk: only USB disks not assigned in Unraid are probed, so that looking for
+# a cold disk (before every run, verify, restore) does not wake the array's disks ("probed":false).
+# blkid names one signature per device and prints nothing for several (ambivalent: VM, util-linux
+# 2.42, ext4 with a FAT boot sector: exit 2, "nothing found"), so wipefs --no-act (it only reads)
+# counts every signature of the disk and its partitions ("signatures"): a disk is blank only when it
+# lists none. A probe that fails (blkid neither 0 nor 2, wipefs not 0) is "unclear", never blank.
+facts() {
+  local boot b n dev props usb byid size pttype parts p sigs mounted holders devs='[]' l e skip probe unclear nsig w
+  boot=$(lsblk -no PKNAME "$(findmnt -no SOURCE /boot 2>/dev/null)" 2>/dev/null | head -1)
+  skip=" $($COSTREL_CLI unraid-names | tr '\n' ' ') "
+  for b in /sys/block/*; do
+    n=${b##*/}
+    case "$n" in loop*|ram*|zram*|md*|dm-*|sr*|nbd*|fd*) continue ;; esac
+    dev=/dev/$n
+    props=$(udevadm info --query=property --name="$dev" 2>/dev/null) || continue
+    usb=false
+    if [ -n "$(sed -n 's/^ID_USB_DRIVER=//p' <<<"$props")" ]; then usb=true; fi
+    case "$(sed -n 's/^ID_PATH=//p' <<<"$props")" in *usb*) usb=true ;; esac
+    byid=""
+    for l in $(sed -n 's/^DEVLINKS=//p' <<<"$props"); do
+      case "$l" in /dev/disk/by-id/usb-*) byid=${l#/dev/disk/by-id/}; break ;;
+                   /dev/disk/by-id/*) [ -n "$byid" ] || byid=${l#/dev/disk/by-id/} ;; esac
+    done
+    size=$(( $(cat "$b/size" 2>/dev/null || echo 0) * 512 ))
+    probe=false
+    if [ "$usb" = true ] && [[ "$skip" != *" $n "* ]]; then probe=true; fi
+    pttype=""; unclear=false; nsig=0
+    if [ $probe = true ]; then
+      pttype=$(blkid -p -s PTTYPE -o value "$dev" 2>/dev/null)
+      case $? in 0|2) ;; *) unclear=true ;; esac
+    fi
+    parts=("$dev"); for p in "$b/$n"*; do [ -e "$p/partition" ] && parts+=("/dev/${p##*/}"); done
+    sigs='[]'; mounted=false; holders=false
+    for p in "${parts[@]}"; do
+      e=""
+      if [ $probe = true ]; then
+        e=$(blkid -p -o export "$p" 2>/dev/null)
+        case $? in 0|2) ;; *) unclear=true ;; esac
+        if w=$(wipefs --no-act --noheadings --parsable "$p" 2>/dev/null); then
+          [ -z "$w" ] || nsig=$(( nsig + $(wc -l <<<"$w") ))
+        else
+          unclear=true
+        fi
+      fi
+      sigs=$(jq -c --arg d "$p" --arg t "$(sed -n 's/^TYPE=//p' <<<"$e")" --arg u "$(sed -n 's/^UUID=//p' <<<"$e")" \
+             --arg l "$(sed -n 's/^LABEL=//p' <<<"$e")" '. + [{dev:$d, type:$t, uuid:$u, label:$l}]' <<<"$sigs")
+      if findmnt -rn -S "$p" >/dev/null 2>&1; then mounted=true; fi
+      if [ -n "$(ls -A "/sys/class/block/${p##*/}/holders" 2>/dev/null)" ]; then holders=true; fi
+    done
+    devs=$(jq -c --arg n "$n" --argjson z "$size" --arg ss "$(sed -n 's/^ID_SERIAL_SHORT=//p' <<<"$props")" \
+           --arg s "$(sed -n 's/^ID_SERIAL=//p' <<<"$props")" --argjson usb "$usb" --arg byid "$byid" \
+           --arg pt "$pttype" --argjson sigs "$sigs" --argjson m "$mounted" --argjson h "$holders" --argjson pr $probe \
+           --argjson uc $unclear --argjson ns $nsig \
+           '. + [{name:$n, size:$z, serial_short:$ss, serial:$s, usb:$usb, byid:$byid, pttype:$pt, sigs:$sigs, mounted:$m, holders:$h, probed:$pr, unclear:$uc, signatures:$ns}]' <<<"$devs")
+  done
+  jq -nc --arg boot "$boot" --argjson devs "$devs" \
+     --arg swap "$(awk 'NR>1 {print $1}' /proc/swaps 2>/dev/null)" \
+     '{boot:$boot, swap:($swap | split("\n") | map(select(length>0))), devices:$devs}'
+}
+verdicts() { facts | $COSTREL_CLI setup-check; }
+
+# ---- set up ----------------------------------------------------------------------------
+SERIAL=""; DISK=""; SOURCE=""; LABEL=""; CONFIRM=""
+PHASE=""; DONE=0; TOUCHED=0; MOUNTED=0; NEWPLAN=""; DEV=""; MNT=""
+phase() { PHASE="$1"; log "setup: phase $1"; }
+rollback() {
+  local rc=$? p
+  [ $DONE = 1 ] && return
+  [ -n "$PHASE" ] || exit "$rc"
+  log "setup of ${LABEL:-?} (serial $SERIAL) failed in phase $PHASE - rolling back"
+  if [ $MOUNTED = 1 ]; then umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null; fi
+  [ -z "$MNT" ] || rmdir "$MNT" 2>/dev/null
+  if [ $TOUCHED = 1 ] && [ -n "$DEV" ]; then
+    for p in "$DEV"-part*; do [ -e "$p" ] && wipefs -af "$p" >/dev/null 2>&1; done
+    wipefs -af "$DEV" >/dev/null 2>&1; sgdisk -Z "$DEV" >/dev/null 2>&1
+    partprobe "$DEV" 2>/dev/null; udevadm settle 2>/dev/null
+  fi
+  [ -z "$NEWPLAN" ] || $COSTREL_CLI disk-unplan "$NEWPLAN" || log "setup: the disk record $NEWPLAN could not be removed"
+  exit "$rc"
+}
+wait_for() { local _; for _ in $(seq 1 50); do [ -e "$1" ] && return 0; sleep 0.2; done; return 1; }
+
+cmd_disk() {
+  local v n byid size content target id src share uuid cap p oldid
+  while [ $# -gt 0 ]; do case "$1" in
+    --serial) SERIAL="${2:-}"; shift 2 ;; --disk) DISK="${2:-}"; shift 2 ;;
+    --source) SOURCE="${2:-}"; shift 2 ;; --label) LABEL="${2:-}"; shift 2 ;;
+    --confirm) CONFIRM="${2:-}"; shift 2 ;;
+    *) die "setup: unknown option $1" ;; esac; done
+  # = costrel_valid_serial
+  [[ "$SERIAL" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || die "setup: --serial <serial> from 'costrel-setup list' required"
+  if [ -n "$DISK" ]; then
+    [ -z "$SOURCE$LABEL" ] || die "setup: either --disk or --source with --label"
+    target=$($COSTREL_CLI setup-target --disk "$DISK") || die "setup: refused"
+  else
+    [ -n "$SOURCE" ] && [ -n "$LABEL" ] || die "setup: --disk <planned disk> or --source <source> --label <label> required"
+    target=$($COSTREL_CLI setup-target --source "$SOURCE" --label "$LABEL") || die "setup: refused"
+  fi
+  id=$(jq -r .id <<<"$target"); src=$(jq -r .source <<<"$target")
+  LABEL=$(jq -r .label <<<"$target"); share=$(jq -r .share <<<"$target")
+  [ "$CONFIRM" = "$LABEL" ] || die "setup: --confirm must repeat the label $LABEL exactly - the disk will be erased"
+  [ -f "$LTS" ] || die "setup: $LTS is missing (xfsprogs too old?)"
+  exec 8>"$COSTREL_VAR/locks/setup"
+  flock -n 8 || die "setup: another setup is running"
+
+  # -------- the disk: exactly one with this serial, and allowed
+  v=$(verdicts | jq -c --arg s "$SERIAL" '[.[] | select(.serial == $s)]') || die "setup: the attached disks could not be read"
+  [ "$(jq length <<<"$v")" = 1 ] || die "setup: $(jq length <<<"$v") attached disks have the serial $SERIAL (expected 1)"
+  v=$(jq -c '.[0]' <<<"$v")
+  [ "$(jq -r .ok <<<"$v")" = true ] || die "setup: refused - $(jq -r .reason <<<"$v")"
+  n=$(jq -r .name <<<"$v"); byid=$(jq -r .byid <<<"$v"); size=$(jq -r .size <<<"$v"); content=$(jq -r .content <<<"$v")
+  oldid=$(jq -r .disk_id <<<"$v")
+  [[ "$byid" =~ ^[A-Za-z0-9._:+-]+$ ]] || die "setup: no usable /dev/disk/by-id name for $n"
+  DEV="/dev/disk/by-id/$byid"
+  [ "$(readlink -f "$DEV")" = "/dev/$n" ] || die "setup: $DEV does not point to /dev/$n"
+  MNT="$MOUNT_BASE/$LABEL"
+  if mountpoint -q "$MNT" 2>/dev/null; then die "setup: something is mounted at $MNT"; fi
+  if [ -d "$MNT" ] && [ -n "$(ls -A "$MNT" 2>/dev/null)" ]; then die "setup: $MNT is not empty"; fi
+
+  trap rollback EXIT
+  if [ -z "$id" ]; then   # a new disk at the end of the set: its record exists from here on
+    phase PLAN
+    id=$($COSTREL_CLI disk-plan "$src" "$LABEL" "$size") || exit 1
+    NEWPLAN=$id
+  fi
+  # the last look before the first write: same device, same size, still allowed
+  v=$(verdicts | jq -c --arg s "$SERIAL" '[.[] | select(.serial == $s)]')
+  [ "$(jq length <<<"$v")" = 1 ] && [ "$(jq -r '.[0].ok' <<<"$v")" = true ] && [ "$(jq -r '.[0].name' <<<"$v")" = "$n" ] \
+    && [ "$(jq -r '.[0].size' <<<"$v")" = "$size" ] && [ "$(readlink -f "$DEV")" = "/dev/$n" ] \
+    || { log "setup: the disk changed between the checks"; exit 1; }
+  log "setup: erasing /dev/$n ($DEV, serial $SERIAL, $size bytes, content $content) for $LABEL [$id]"
+
+  phase WIPE; TOUCHED=1
+  for p in "$DEV"-part*; do [ -e "$p" ] && { wipefs -af "$p" >/dev/null || exit 1; }; done
+  wipefs -af "$DEV" >/dev/null || exit 1
+  phase PARTITION
+  sgdisk -Z -n1:0:0 -t1:8300 -c1:costrel "$DEV" >/dev/null || exit 1
+  partprobe "$DEV" 2>/dev/null; udevadm settle 2>/dev/null
+  wait_for "$DEV-part1" || { log "setup: the partition did not appear"; exit 1; }
+  phase MKFS
+  # lts_5.15: readable from kernel 5.15 on (Unraid's own defaults need newer kernels)
+  mkfs.xfs -q -f -c options="$LTS" -L "$LABEL" "$DEV-part1" >/dev/null || exit 1
+  udevadm settle 2>/dev/null
+  uuid=$(blkid -p -s UUID -o value "$DEV-part1") || exit 1
+  [[ "$uuid" =~ ^[0-9a-f-]{36}$ ]] || { log "setup: no XFS UUID"; exit 1; }
+  phase MOUNT
+  mkdir -p "$MNT" || exit 1
+  mount -t xfs -o noatime "$DEV-part1" "$MNT" || exit 1
+  MOUNTED=1
+  cap=$(df -B1 --output=avail "$MNT" | tail -1 | tr -d ' ')
+  [[ "$cap" =~ ^[0-9]+$ ]] && [ "$cap" -gt 0 ] || { log "setup: free space unknown"; exit 1; }
+  phase CONTENT
+  mkdir -p "$MNT/.costrel" || exit 1
+  $COSTREL_CLI setup-marker "$id" "$SERIAL" "$uuid" > "$MNT/.costrel/disk.json" || exit 1
+  $COSTREL_CLI setup-readme "$id" > "$MNT/LIESMICH.txt" || exit 1
+  $COSTREL_CLI setup-contents "$id" > "$MNT/COSTREL-INHALT.txt" || exit 1
+  mkdir -m 0777 "$MNT/$share" || exit 1
+  chown 99:100 "$MNT/$share" 2>/dev/null || true
+  phase UNMOUNT
+  sync; umount "$MNT" || exit 1
+  MOUNTED=0; rmdir "$MNT" 2>/dev/null
+  phase REGISTER
+  $COSTREL_CLI disk-register "$id" "$SERIAL" "$uuid" "$cap" "$size" || exit 1
+  DONE=1; trap - EXIT
+  # an own retired disk was erased just now: what its cold inventory says is gone
+  if [ "$content" = retired ] && [ -n "$oldid" ]; then
+    $COSTREL_CLI cold-drop "$oldid" || log "setup: the cold inventory of the retired disk [$oldid] could not be removed"
+  fi
+  log "setup: $LABEL [$id] set up (serial $SERIAL, XFS $uuid, $cap bytes free)"
+  jq -nc --argjson c "$cap" '{capacity: $c}' | $COSTREL_CLI history-add setup "$id" ok >/dev/null 2>&1 || log "setup: the history could not be written"
+  "$(dirname "$(readlink -f "$0")")/costrel-assign" >/dev/null 2>&1 || true   # the real size replaces the estimate
+  jq -nc --arg id "$id" --arg l "$LABEL" --arg s "$SERIAL" --arg u "$uuid" --argjson c "$cap" \
+     '{id:$id, label:$l, serial:$s, xfs_uuid:$u, capacity:$c}'
+}
+
+case "${1:-}" in
+  list) verdicts ;;
+  disk) shift; cmd_disk "$@" ;;
+  *) sed -n '2,13p' "$0"; exit 1 ;;
+esac

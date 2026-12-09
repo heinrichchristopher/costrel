@@ -1,0 +1,85 @@
+<?xml version='1.0' standalone='yes'?>
+<!DOCTYPE PLUGIN [
+<!ENTITY name      "costrel">
+<!ENTITY author    "heinrichchristopher">
+<!ENTITY version   "2026.12.02">
+<!ENTITY launch    "Settings/Costrel">
+<!ENTITY gitURL    "https://raw.githubusercontent.com/heinrichchristopher/costrel/main">
+<!ENTITY pluginURL "&gitURL;/costrel.plg">
+<!ENTITY pkgURL    "https://github.com/heinrichchristopher/costrel/releases/download/&version;">
+<!ENTITY pkgName   "costrel-&version;-noarch-1.txz">
+<!ENTITY pkgMD5    "00000000000000000000000000000000">
+<!ENTITY plgPath   "/boot/config/plugins/&name;">
+<!ENTITY emhttp    "/usr/local/emhttp/plugins/&name;">
+]>
+
+<PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;"
+        pluginURL="&pluginURL;" min="7.4.0"
+        support="https://github.com/heinrichchristopher/costrel/issues">
+
+<CHANGES>
+</CHANGES>
+
+<!-- pre-install: sanity checks -->
+<FILE Run="/bin/bash">
+<INLINE>
+set -e
+for bin in php perl jq rsync flock find mkfs.xfs; do
+  command -v "$bin" >/dev/null 2>&amp;1 || { echo "costrel: required binary '$bin' not found"; exit 1; }
+done
+mkdir -p &plgPath;
+</INLINE>
+</FILE>
+
+<!-- package download + install -->
+<FILE Name="&plgPath;/&pkgName;" Run="upgradepkg --install-new --reinstall">
+<URL>&pkgURL;/&pkgName;</URL>
+<MD5>&pkgMD5;</MD5>
+</FILE>
+
+<!-- post-install -->
+<FILE Run="/bin/bash">
+<INLINE>
+set -e
+chmod 0755 &emhttp;/scripts/costrel-* &emhttp;/event/*
+mkdir -p /var/local/costrel/locks /var/local/costrel/tmp /var/log/costrel
+# plugging in starts a run: the udev rule lives in RAM, written at every install and boot
+if php &emhttp;/include/cli.php udev-write; then udevadm control --reload-rules 2>/dev/null || true; fi
+# every 15 min inventory and watcher, once a day reminders
+php &emhttp;/include/cli.php cron-write || echo "costrel: the cron entries did not reach cron"
+# during its own install update_cron does not know the plugin yet (Shive), the entry went to
+# dynamix/ as well: once installed, the own file suffices and the second copy goes again
+echo "php &emhttp;/include/cli.php cron-write" | at now + 1 minute >/dev/null 2>&amp;1 || true
+# the watcher, if the array runs (at boot event/disks_mounted starts it). A running one stays,
+# unless its code changed. Without --now: it waits for sleeping disks rather than wake them
+# German tab titles: Unraid reads them from the language pack's directory (RAM) - write ours there
+php &emhttp;/include/cli.php titles-sync >/dev/null || true
+if grep -x 'mdState="STARTED"' /var/local/emhttp/var.ini >/dev/null 2>&amp;1; then
+  setsid &emhttp;/scripts/costrel-watch update &lt;/dev/null >/dev/null 2>&amp;1 &amp;
+fi
+echo ""
+echo "-----------------------------------------------------------"
+echo " costrel &version; installed."
+echo "-----------------------------------------------------------"
+</INLINE>
+</FILE>
+
+<!-- remove -->
+<FILE Run="/bin/bash" Method="remove">
+<INLINE>
+# the watcher first: its journal goes to the flash, and costrel-inotify and its reader end with it
+[ -x &emhttp;/scripts/costrel-watch ] &amp;&amp; timeout 60 &emhttp;/scripts/costrel-watch stop >/dev/null 2>&amp;1
+pkill -TERM -f "&emhttp;/scripts/costrel-" 2>/dev/null || true
+rm -f /etc/udev/rules.d/99-costrel.rules; udevadm control --reload-rules 2>/dev/null || true
+rm -f &plgPath;/costrel.cron /boot/config/plugins/dynamix/costrel.cron
+[ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
+# our tab-title file in the language pack (RAM)
+php &emhttp;/include/cli.php titles-remove 2>/dev/null || true
+removepkg &name; 2>/dev/null || true
+rm -rf &emhttp; /var/local/costrel
+# NOTE: &plgPath; (model, inventory) and /mnt/diskN/costrel are intentionally kept.
+echo "costrel removed. Config left in &plgPath; - delete manually if unwanted."
+</INLINE>
+</FILE>
+
+</PLUGIN>

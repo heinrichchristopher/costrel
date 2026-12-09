@@ -1,0 +1,14 @@
+Menu="Costrel:9"
+Title="Options"
+Tabs="true"
+Markdown="false"
+---
+<?php require_once '/usr/local/emhttp/plugins/costrel/include/head.php'; ?>
+<div class="costrel" id="costrel-settings">
+  <div class="costrel-section">
+    <div class="costrel-section-head"><h3><i class="fa fa-sliders"></i> <?=costrel_t('Options')?></h3><span class="costrel-hint"><?=costrel_t('apply to every source and cold disk')?></span></div>
+    <div id="costrel-cfg"><?=costrel_t('loading…')?></div>
+    <div class="costrel-actions"><a class="costrel-btn" onclick="Costrel.cfg.save()"><i class="fa fa-check"></i> <?=costrel_t('Apply')?></a> <span id="costrel-cfg-msg" class="costrel-hint"></span></div>
+  </div>
+</div>
+<script>$(function(){ Costrel.cfg.load(); });</script>

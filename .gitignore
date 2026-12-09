@@ -1,0 +1,6 @@
+# VM state: Unraid download, flash build, SSH key of the test VM, domain XML, saves
+dev/vm/.state/
+dev/vm/local.conf
+.DS_Store
+# build.sh output
+build/

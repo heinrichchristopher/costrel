@@ -1,0 +1,42 @@
+/* costrel - dashboard tile (Shive's shive-tile.css; the sketches in docs/KONZEPT.md, WebUI) */
+.costrel-tile-logo{width:32px;height:32px;vertical-align:middle}
+.Theme--black .costrel-tile-logo,.Theme--gray .costrel-tile-logo{filter:invert(1)}
+.costrel-health-ok{color:var(--green-500,#5cb85c)}.costrel-health-warn{color:var(--orange-500,#f0ad4e)}.costrel-health-err{color:var(--red-500,#d9534f)}.costrel-health-off{opacity:.5}
+/* the status chips of the Overview (css/costrel.css, .costrel-chip), at the tile's size: 12px like the
+   tile's small text, a 3px colour edge. A chip moves to the next line as a whole; only one wider than
+   the tile breaks inside, its value flowing on after the key (a long list of disks) */
+#costrel-tile-body .costrel-chips{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 6px}
+#costrel-tile-body .costrel-chip{display:inline-block;max-width:100%;box-sizing:border-box;padding:1px 7px;border:1px solid rgba(128,128,128,.28);border-left:3px solid rgba(128,128,128,.28);border-radius:4px;background:rgba(128,128,128,.06);font-size:12px;line-height:18px}
+#costrel-tile-body .costrel-chip-k{opacity:.65;white-space:nowrap}
+#costrel-tile-body .costrel-chip-v{overflow-wrap:anywhere}
+#costrel-tile-body .costrel-chip.is-ok{border-left-color:var(--green-500,#3fa45b)}#costrel-tile-body .costrel-chip.is-warn{border-left-color:var(--orange-500,#e8a23a)}
+#costrel-tile-body .costrel-chip.is-err{border-left-color:var(--red-500,#d9534f)}#costrel-tile-body .costrel-chip.is-run{border-left-color:var(--blue-500,#337ab7)}
+#costrel-tile-body .costrel-chip.is-off{opacity:.75}
+/* the two chips that open the Overview look clickable, as there (css/costrel.css, is-act) */
+#costrel-tile-body .costrel-chip.is-act{background:rgba(128,128,128,.13);cursor:pointer}
+#costrel-tile-body .costrel-chip.is-act:hover{border-top-color:var(--orange,#f15a2c);border-right-color:var(--orange,#f15a2c);border-bottom-color:var(--orange,#f15a2c);background:rgba(128,128,128,.2)}
+#costrel-tile-body .costrel-chip-go{margin-left:.15em;opacity:.6}#costrel-tile-body .costrel-chip.is-act:hover .costrel-chip-go{opacity:1;color:var(--orange,#f15a2c)}
+/* rows as in Unraid's own tiles (Array, Shares): 13px text, 3px above and below (25px), no rule between
+   them; a source's heading small like their column headings (11px), but not in upper case: the share's
+   name is free text, and "Media" and "media" may be two shares */
+#costrel-tile-body .costrel-src{padding:10px 0 3px;font-size:11px;font-weight:400;overflow-wrap:anywhere}
+#costrel-tile-body .costrel-src .costrel-meta{white-space:nowrap}
+#costrel-tile-body .costrel-row{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:3px 0}
+#costrel-tile-body .costrel-meta{opacity:.8;font-size:.9em;text-align:right}
+#costrel-tile-body .costrel-pill{display:inline-block;padding:0 .45em;border-radius:999px;background:rgba(232,162,58,.18);font-size:.95em;white-space:nowrap}
+#costrel-tile-body .costrel-uptodate{color:var(--green-500,#3fa45b)}
+#costrel-tile-body .costrel-banner{margin:0 0 .4rem;padding:.35rem .5rem;border-radius:4px;background:var(--red-500,#d9534f);color:#fff}
+#costrel-tile-body .costrel-next{margin-top:.4rem;padding:.3rem .5rem;border-radius:4px;background:rgba(47,128,237,.1);font-size:.88em;white-space:normal}
+#costrel-tile-body .costrel-prog{padding:.1rem 0 .3rem 1.3rem}
+#costrel-tile-body .costrel-prog-bar{height:.35rem;border-radius:999px;background:var(--gray-300,rgba(128,128,128,.25));overflow:hidden}
+#costrel-tile-body .costrel-prog-bar>span{display:block;height:100%;border-radius:999px;background:var(--blue-500,#2f80ed);transition:width .9s ease}
+#costrel-tile-body .costrel-prog-bar.is-ind>span{width:30%;animation:costrel-tile-ind 1.6s ease-in-out infinite}
+@keyframes costrel-tile-ind{0%{margin-left:-30%}100%{margin-left:100%}}
+/* Unraid's dashboard cell is white-space:nowrap: a long line pushed the whole column wider (and
+   back when the bar went). Every line here wraps, between its parts (each one piece, "1,5 MB/s"
+   stays whole); a part with names (.is-name: unit, disk) also inside, a long one would stick out.
+   Light and disk name side by side, so a long name does not leave the light alone on the first line */
+#costrel-tile-body{white-space:normal}
+#costrel-tile-body .costrel-row>span:first-child{display:flex;align-items:baseline;gap:.3em;min-width:0;overflow-wrap:anywhere}#costrel-tile-body .costrel-row>span:first-child>a{min-width:0}
+#costrel-tile-body .costrel-meta>span{white-space:nowrap}#costrel-tile-body .costrel-meta>span.is-name{white-space:normal;overflow-wrap:anywhere}
+#costrel-tile-body .costrel-prog-text{font-size:.82em;opacity:.75;margin-top:.1rem;white-space:normal}#costrel-tile-body .costrel-prog-text>span{white-space:nowrap}#costrel-tile-body .costrel-prog-text>span.is-name{white-space:normal;overflow-wrap:anywhere}

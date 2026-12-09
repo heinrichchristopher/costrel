@@ -1,0 +1,9 @@
+#!/bin/bash
+# costrel - the array stops: a run still going is stopped (when "stopping" did not come), then the
+# watcher ends and writes its journal to the flash. It watches /mnt/user, which is about to be
+# unmounted; left running it would watch the old mount after the next array start and see
+# nothing. emhttpd waits for this script.
+S=/usr/local/emhttp/plugins/costrel/scripts
+timeout 70 $S/costrel-auto array-stop >/dev/null 2>&1
+timeout 60 $S/costrel-watch stop >/dev/null 2>&1
+exit 0

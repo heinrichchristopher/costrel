@@ -1,0 +1,108 @@
+#!/bin/bash
+# costrel-run - backup run of one cold disk (docs/KONZEPT.md, Backup-Lauf). JSON summary on
+# stdout, log on stderr and in /var/log/costrel/run.log.
+#
+#   costrel-run <disk> [--wait] [--keep] [--full]
+#       <disk>: label or id of an active cold disk; it must be attached.
+#       --full  compare every unit, also with a complete journal (else a fast run looks only at the
+#               units the journal saw changes in; every RUN_FULL_EVERY-th run is full anyway)
+#       --wait  wait for a running run, verify or restore (one at a time) instead of exit 75
+#       --keep  leave the disk attached and spinning after an ok run (costrel-auto: a verify follows;
+#               by hand, tests); a stopped run gives it back all the same
+#   costrel-run stop <disk>      stop that disk's run now: the copy ends, the disk is recorded as it
+#                                is, unmounted, put to sleep and detached ("can be removed")
+#   costrel-run release <disk>   let the next run of that disk pass the brake once
+#   costrel-run eject <disk>     a plugged-in disk without a job: put to sleep and detached like at the
+#                                end of a run ("can be removed"); refused while a job runs or waits
+#                                for it, or while anything of it is mounted
+#
+# Checks before the disk is touched (lib/attach.sh): an active cold disk, attached exactly once,
+# its XFS UUID; the array check passes (started, every disk healthy, mounted and the one the
+# inventory knows; no restore mode); the source share is not empty. Nothing on the disk is mounted.
+# After the run: unmount, sleep (hdparm -y), detach (sysfs delete), notification. On an error the
+# disk is unmounted but stays attached.
+# Exit 0 ok / warning / stopped, 1 error or refused, 3 brake or no space, 75 another run, verify or restore.
+set -uo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=lib/common.sh
+source "$HERE/lib/common.sh"
+# shellcheck source=lib/attach.sh
+source "$HERE/lib/attach.sh"
+# shellcheck source=lib/run.sh
+source "$HERE/lib/run.sh"
+costrel_dirs
+# shellcheck disable=SC2034  # read by log() in lib/common.sh
+LOG_FILE="$COSTREL_LOG/run.log"
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_WHAT=run
+# shellcheck disable=SC2034  # read by lib/attach.sh
+CD_FAILED="not backed up"
+
+case "${1:-}" in
+  stop) cd_stop "${2:-}"; exit 0 ;;
+  release)
+    d=$(cd_disk_json "${2:-}"); [ -n "$d" ] || die "run: unknown disk"
+    $COSTREL_CLI run-release "$(jq -r .id <<<"$d")" || exit 1
+    log "run: the brake of $(jq -r .label <<<"$d") is released for its next run"
+    exit 0 ;;
+  eject)
+    cd_lookup "${2:-}"
+    if [ -f "$CD_ACTIVE" ] && [ "$(jq -r .disk "$CD_ACTIVE")" = "$ID" ]; then die "run: a job runs on $LABEL"; fi
+    v=$("$HERE/costrel-setup" list | jq -c --arg s "$SERIAL" '[.[] | select(.serial == $s)]') || die "run: the attached disks could not be read"
+    [ "$(jq length <<<"$v")" != 0 ] || die "run: $LABEL is not plugged in"
+    [ "$(jq length <<<"$v")" = 1 ] || die "run: $(jq length <<<"$v") attached disks have the serial $SERIAL (expected 1)"
+    DEVNAME=$(jq -r '.[0].name' <<<"$v")
+    [[ "$DEVNAME" =~ ^[a-z0-9]+$ ]] && [ -e "/sys/block/$DEVNAME" ] || die "run: $LABEL is not plugged in"
+    m=$(lsblk -nro MOUNTPOINT "/dev/$DEVNAME" 2>/dev/null | sed '/^$/d' | head -1)
+    [ -z "$m" ] || die "run: $LABEL is mounted at $m"
+    sync; cd_detach
+    [ ! -e "/sys/block/$DEVNAME" ] || die "run: $LABEL could not be ejected"
+    log "run: $LABEL ejected (asleep and detached): it can be removed"
+    exit 0 ;;
+  ''|-*) sed -n '2,23p' "$0"; exit 1 ;;
+esac
+
+REF="$1"; shift
+WAIT=0; KEEP=0
+# shellcheck disable=SC2034  # RUN_FULL is read by lib/run.sh
+while [ $# -gt 0 ]; do case "$1" in
+  --wait) WAIT=1 ;; --keep) KEEP=1 ;; --full) RUN_FULL=1 ;;
+  *) die "run: unknown option $1" ;; esac; shift; done
+
+cd_lookup "$REF"
+cd_lock "$WAIT"
+cd_array_check
+# a fresh inventory of the disks that run anyway, then the assignment: it follows what the journal
+# saw since (renamed units keep their disk) even when the inventory did not need a new scan
+"$HERE/costrel-inventory" >/dev/null 2>&1 || true
+"$HERE/costrel-assign" --no-wake >/dev/null 2>&1 || true
+cd_find
+
+# ---- the source
+src=$($COSTREL_CLI source-list | jq -r --arg s "$(jq -r .source <<<"$D")" '.[$s].share // empty')
+[ -n "$src" ] && [ -d "/mnt/user/$src" ] && [ -n "$(ls -A "/mnt/user/$src" 2>/dev/null)" ] || cd_refuse "the source share /mnt/user/$src is missing or empty"
+
+cd_mount rw
+run_disk_present() { cd_present; }
+cd_active
+
+trap 'RUN_STOP=1; run_reap' TERM INT
+log "run: $LABEL [$ID] on /dev/$DEVNAME mounted at $MNT"
+T0=$(date +%s)
+run_disk "$ID" "$MNT"; rc=$?
+[ $rc = 0 ] || RUN_STATUS=error
+trap - TERM INT
+
+# ---- unmount, sleep, detach
+cd_unmount || RUN_STATUS=error
+# shellcheck disable=SC2034  # read by cd_job_note in lib/attach.sh
+MIN=$(cd_duration "$T0")
+case "$RUN_STATUS" in
+  ok|warning) [ $KEEP = 1 ] || cd_detach ;;
+  stopped) cd_detach ;;
+esac
+[ -n "$RUN_SUMMARY" ] || RUN_SUMMARY=$(jq -nc --arg s "${RUN_STATUS:-error}" --arg d "$ID" --arg l "$LABEL" '{disk:$d, label:$l, status:$s}')
+cd_job_note "$RUN_SUMMARY" "${RUN_STATUS:-error}"
+cd_history_end "${RUN_STATUS:-error}" "$RUN_SUMMARY" "$T0"
+jq -c --arg s "${RUN_STATUS:-error}" '.status = $s' <<<"$RUN_SUMMARY"
+case "$RUN_STATUS" in ok|warning|stopped) exit 0 ;; brake|nospace) exit 3 ;; *) exit 1 ;; esac
