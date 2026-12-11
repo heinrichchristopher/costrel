@@ -852,7 +852,10 @@ the way out translates by matching the catalog's formats (`costrel_tr`).
 - **Sizes and unit names in logs and messages** are English (`costrel_size_log`: "1.5 GB",
   `costrel_unit_log`: "Filme/(files)", escaped once); `costrel_run_human` and
   `costrel_run_unit_label` are German, for `COSTREL-INHALT.txt` only. A translated message names
-  number and unit apart (`costrel_size_parts`, catalog `(%d %s)`), so German gets "1,5 GB".
+  number and unit apart (`costrel_size_parts`, catalog `(%d %s)`), so German gets "1,5 GB". Both
+  live in `base.php` (notify.php needs them without run.php); the unit is the one that fits
+  ("7.35 TB", never "7347.83 GB"). jq in the restore script: `RESTORE_JQ_SIZE` (lib/restore.sh),
+  the same units, free space rounded down and the space needed rounded up.
 - **Numbers**: a `%d` filled in German gets a decimal comma (`costrel_fill`: "1,05 GB"), like the GUI's
   `Costrel.util.num`; amounts with decimals are `%d` in the catalog.
 - **Checks** (`test/run.sh`, section "German messages"):

@@ -403,14 +403,8 @@ function costrel_run_unit_label(string $u): string {
   return substr($u, -1) === '/' ? $u . '(Dateien)' : $u;
 }
 
-/* The same two for logs and messages, English: "1.5 GB" (a translated message writes the decimal
-   comma: costrel_fill), "Filme/(files)". */
-function costrel_size_log(int $b): string { return implode(' ', costrel_size_parts($b)); }
-/* [number, unit]: a message that is translated names them apart ("%d %s"), so German gets "1,5 GB" */
-function costrel_size_parts(int $b): array {
-  foreach (['TB' => 1e12, 'GB' => 1e9, 'MB' => 1e6, 'kB' => 1e3] as $u => $f) if ($b >= $f) return [(string)(round($b / $f * 100) / 100), $u];
-  return [(string)$b, 'B'];
-}
+/* The same two for logs and messages, English: the size is costrel_size_log (base.php), the unit
+   "Filme/(files)". */
 function costrel_unit_log(string $u): string {
   $u = costrel_tsv_esc($u);
   if ($u === '/') return '(files in the share folder)';

@@ -14,7 +14,7 @@ $note = static fn(string $k, string $st, array $s, bool $keep = false) => costre
 if (($argv[1] ?? '') === 'lines') {
   $variants = [
     'run'     => [$run, ['label' => 'm1'] /* no numbers (refused before the summary) */, ['files' => 1, 'copied' => 1, 'units' => 1, 'deleted' => 1] + $run],
-    'verify'  => [$ver, ['pending' => 1, 'differs' => 1, 'complete' => false, 'done' => 7] + $ver, ['pending' => 4, 'differs' => 3] + $ver],
+    'verify'  => [$ver, ['bytes' => 7347830000000] + $ver, ['pending' => 1, 'differs' => 1, 'complete' => false, 'done' => 7] + $ver, ['pending' => 4, 'differs' => 3] + $ver],
     'restore' => [$res, ['restored' => 1, 'missing' => 1, 'differs' => 1, 'none' => 1, 'others' => [['label' => 'm2', 'files' => 1]]] + $res,
                   ['missing' => 5, 'differs' => 2, 'none' => 3, 'others' => [['label' => 'm2', 'files' => 4], ['label' => 'm3', 'files' => 1]]] + $res],
   ];
@@ -37,6 +37,7 @@ $o['run_ok_keep'] = $note('run', 'ok', $run, true);
 $o['run_brake'] = $note('run', 'brake', $run);
 $o['run_none'] = $note('run', '', ['label' => 'm1']);
 $o['verify_ok_pending'] = $note('verify', 'ok', ['pending' => 3] + $ver);
+$o['verify_ok_tb'] = $note('verify', 'ok', ['files' => 429, 'bytes' => 7347830000000, 'done' => 185, 'units' => 185] + $ver);
 $o['verify_differs_part'] = $note('verify', 'differs', ['differs' => 1, 'complete' => false, 'done' => 7] + $ver);
 $o['restore_ok'] = $note('restore', 'ok', ['none' => 2, 'others' => [['label' => 'm2', 'files' => 1], ['label' => 'm3', 'files' => 4]]] + $res);
 $o['restore_partial1'] = $note('restore', 'partial', ['missing' => 1, 'restored' => 1] + $res);

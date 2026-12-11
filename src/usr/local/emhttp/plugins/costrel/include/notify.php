@@ -2,14 +2,11 @@
 /* costrel - the words at the end of a run, a verify or a restore: the notification (level, subject,
    one message per line) and the log line. Pure, so test/run.sh checks every status in English and
    German; the scripts call it through `cli.php job-note` (lib/attach.sh cd_job_note) and
-   cd_notify translates each line on the way out. Every line is one whole message: the catalog
+   cd_notify translates each line on the way out. Sizes in the unit that fits (costrel_size_parts:
+   "7.35 TB", "1.05 GB"; number and unit apart, so German writes the decimal comma). Every line is one whole message: the catalog
    (include/lang/de_DE.json) holds it as a format, the log stays English. */
 declare(strict_types=1);
-
-/* A number of GB as jq prints it: 2 decimals at most, no trailing zeros. */
-function costrel_note_gb(int|float $bytes): string {
-  return (string)(round($bytes / 1e9 * 100) / 100);
-}
+require_once __DIR__ . '/base.php';
 
 /* $kind run|verify|restore; $status the job's end status; $s its summary (label, numbers);
    $keep: the disk stays attached (--keep); $min: the duration ("3 min").
@@ -33,8 +30,8 @@ function costrel_job_note(string $kind, string $status, array $s, bool $keep, st
     };
   }
   if ($kind === 'verify') {
-    $gb = costrel_note_gb($n('bytes'));
-    $fill = "{$n('files')} files ($gb GB) in {$n('done')}/{$n('units')} units";
+    [$num, $unit] = costrel_size_parts($n('bytes'));
+    $fill = "{$n('files')} files ($num $unit) in {$n('done')}/{$n('units')} units";
     $pend = $n('pending') > 0 ? "{$n('pending')} not backed up yet (the next run)" : '';
     switch ($status) {
       case 'ok':
@@ -54,8 +51,8 @@ function costrel_job_note(string $kind, string $status, array $s, bool $keep, st
     }
   }
   // restore
-  $gb = costrel_note_gb($n('bytes'));
-  $fill = $n('restored') === 1 ? "1 file ($gb GB) restored and checked" : "{$n('restored')} files ($gb GB) restored and checked";
+  [$num, $unit] = costrel_size_parts($n('bytes'));
+  $fill = $n('restored') === 1 ? "1 file ($num $unit) restored and checked" : "{$n('restored')} files ($num $unit) restored and checked";
   $others = array_values(array_filter((array)($s['others'] ?? []), 'is_array'));
   $next = $others
     ? 'still to restore: ' . implode(', ', array_map(static fn($o) => (string)($o['label'] ?? '') . ' (' . ((int)($o['files'] ?? 0) === 1 ? '1 file' : (int)($o['files'] ?? 0) . ' files') . ')', $others))

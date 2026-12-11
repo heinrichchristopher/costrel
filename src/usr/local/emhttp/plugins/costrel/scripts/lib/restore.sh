@@ -11,6 +11,11 @@
 #     per item: copy (rsync --files-from, --update, no --delete), then check (rsync -n --checksum
 #     against the target, both sides out of the page cache). Sets RESTORE_SUMMARY (JSON of
 #     restore-finish) and RESTORE_STATUS. Returns 0 when it got to the end.
+#   RESTORE_JQ_SIZE
+#     jq: def size(bytes; round): [number, unit] in the unit that fits, 2 decimals rounded by round
+#     (floor for what is free, ceil for what is needed, round else), as costrel_size_parts in
+#     include/base.php: [7.35, "TB"]. Put it before the jq program; a message writes the two apart
+#     ("\($n) \($u)") so the catalog's "%d %s" gives German its decimal comma.
 #
 # Stopping: the caller's TERM trap sets RUN_STOP=1 and calls run_reap; a unit whose copy began
 # is checked with the next restore from this disk.
@@ -19,6 +24,9 @@ RESTORE_PREP=""
 RESTORE_SUMMARY=""
 # shellcheck disable=SC2034  # read by the caller (costrel-restore)
 RESTORE_STATUS=""
+# shellcheck disable=SC2016,SC2034  # jq, not the shell; read by the caller (costrel-restore)
+RESTORE_JQ_SIZE='def size(b; r): (if b >= 1e12 then [1e12, "TB"] elif b >= 1e9 then [1e9, "GB"] elif b >= 1e6 then [1e6, "MB"]
+  elif b >= 1e3 then [1e3, "kB"] else [1, "B"] end) as [$f, $u] | [b / $f * 100 | r / 100, $u]; '
 
 # drop a unit folder's files from the page cache, so the check reads them from the disk
 restore_uncache() {   # <mode> <dir>

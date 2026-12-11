@@ -135,11 +135,11 @@ case $rc in
      cd_history nothing
      jq -c '{disk, label, status: "nothing"}' <<<"$RESTORE_PREP"
      exit 0 ;;
-  3) why=$(jq -r --arg l "$LABEL" '[(.refused.gone[] | if .slot == "" then "files that came after the last inventory (\(.files)) have no known disk to go back to (several disks failed) - costrel-restore \($l) --user"
+  3) why=$(jq -r --arg l "$LABEL" "$RESTORE_JQ_SIZE"'[(.refused.gone[] | if .slot == "" then "files that came after the last inventory (\(.files)) have no known disk to go back to (several disks failed) - costrel-restore \($l) --user"
                                                       else "files of \(.slot) (\(.files)) have no disk to go back to - costrel-restore \($l) --user" end),
-                                    (.refused.space[] | (.avail / 1e9 * 100 | floor / 100) as $a | (.need / 1e9 * 100 | ceil / 100) as $n
-                                       | if .target == "user" then "/mnt/user has \($a) GB free, the files need \($n) GB"
-                                         else "\(.target) has \($a) GB free, the files need \($n) GB - costrel-restore \($l) --user writes them through /mnt/user" end)] | join("; ")' <<<"$RESTORE_PREP")
+                                    (.refused.space[] | size(.avail; floor) as [$a, $au] | size(.need; ceil) as [$n, $nu]
+                                       | if .target == "user" then "/mnt/user has \($a) \($au) free, the files need \($n) \($nu)"
+                                         else "\(.target) has \($a) \($au) free, the files need \($n) \($nu) - costrel-restore \($l) --user writes them through /mnt/user" end)] | join("; ")' <<<"$RESTORE_PREP")
      log "restore: $LABEL $CD_FAILED: $why"
      cd_history refused "$(jq -nc --arg r "$why" '{reason: $r}')"
      cd_notify alert "Costrel: $LABEL $CD_FAILED" "$why"
@@ -147,7 +147,7 @@ case $rc in
      exit 3 ;;
   *) cd_refuse "no restore list for this disk" ;;
 esac
-log "restore: $(jq -r '"\(.label): \(.files) files (\(.bytes / 1e9 * 100 | round / 100) GB) in \(.copy) units" + (if .check > 0 then ", \(.check) units to check from before" else "" end) + (if .user then ", through /mnt/user" else "" end)' <<<"$RESTORE_PREP")"
+log "restore: $(jq -r "$RESTORE_JQ_SIZE"'"\(.label): \(.files) files (\(size(.bytes; round) | join(" "))) in \(.copy) units" + (if .check > 0 then ", \(.check) units to check from before" else "" end) + (if .user then ", through /mnt/user" else "" end)' <<<"$RESTORE_PREP")"
 jq -r '.unsafe[] | "restore: unit name cannot be a path, not restored: \(.)"' <<<"$RESTORE_PREP" | while IFS= read -r l; do log "$l"; done
 
 cd_mount ro

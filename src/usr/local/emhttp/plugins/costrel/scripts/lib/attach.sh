@@ -24,7 +24,8 @@
 #   cd_unmount          unmount, drop active.json; 1 when it stayed mounted
 #   cd_detach           sleep (hdparm -y) and detach (sysfs delete)
 #   cd_stop <ref>       TERM to the run, verify or restore of that disk
-#   cd_duration <t0>    "N s" under a minute, else "N min"
+#   cd_duration <t0> [now]  "N s" under a minute, "N min" under an hour, else "H h M min" (as dur()
+#                       in js/costrel.js: whole minutes first, 7170 s is "2 h 0 min")
 #   cd_notify <normal|warning|alert> <subject> <description>   the description: one message per
 #                       line, lines joined with <br>; each is translated (German Unraid) and
 #                       HTML-escaped on the way out, the log stays English
@@ -174,6 +175,10 @@ cd_stop() {
 }
 
 cd_duration() {
-  local s=$(( $(date +%s) - $1 ))
-  if [ $s -lt 60 ]; then echo "$s s"; else echo "$(( (s + 30) / 60 )) min"; fi
+  local s=$(( ${2:-$(date +%s)} - $1 )) m
+  [ $s -lt 0 ] && s=0
+  m=$(( (s + 30) / 60 ))
+  if [ $s -lt 60 ]; then echo "$s s"
+  elif [ $m -lt 60 ]; then echo "$m min"
+  else echo "$(( m / 60 )) h $(( m % 60 )) min"; fi
 }

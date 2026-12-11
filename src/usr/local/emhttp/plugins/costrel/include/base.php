@@ -157,6 +157,14 @@ function costrel_valid_share(string $s): bool {
 
 /* Paths in TSV files: backslash, tab, newline and CR are escaped, so one line is one record even
    for hostile names (anyone who can write to a share chooses them). */
+/* A size for logs and messages, English, in the unit that fits: "1.5 GB", "7.35 TB" (a translated
+   message writes the decimal comma: costrel_fill). */
+function costrel_size_log(int $b): string { return implode(' ', costrel_size_parts($b)); }
+/* [number, unit]: a message that is translated names them apart ("%d %s"), so German gets "1,5 GB" */
+function costrel_size_parts(int $b): array {
+  foreach (['TB' => 1e12, 'GB' => 1e9, 'MB' => 1e6, 'kB' => 1e3] as $u => $f) if ($b >= $f) return [(string)(round($b / $f * 100) / 100), $u];
+  return [(string)$b, 'B'];
+}
 function costrel_tsv_esc(string $s): string {
   return strtr($s, ["\\" => "\\\\", "\t" => "\\t", "\n" => "\\n", "\r" => "\\r"]);
 }
